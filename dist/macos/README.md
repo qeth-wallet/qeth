@@ -27,6 +27,9 @@ mount either disk image and pass its app to the probe:
 uv run --no-project python dist/macos/smoke.py /Volumes/qeth-macos/qeth-macos.app
 ```
 
+Normal qeth launches honor `SSL_CERT_FILE`, and the smoke test deliberately
+sets it to an external CA file to confirm that the package check fails.
+
 For a hardware check, use the mounted app on a Mac with a camera. Open the QR
 scanner, allow access if macOS asks, and scan a test QR code. Connect a Ledger
 or Trezor over USB and confirm that qeth can show an address from the device.

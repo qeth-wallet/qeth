@@ -5,10 +5,12 @@ dialog's line edits rendered as short boxes in the middle (a Mac report of
 the chain-RPC dialog). The base replaces those defaults; a proxy style that
 answers the style hints the way QMacStyle does reproduces it on Linux."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFormLayout, QLineEdit, QProxyStyle, QStyle, QVBoxLayout,
 )
@@ -74,13 +76,31 @@ def test_an_explicit_policy_is_left_alone(qtbot, mac_style):
     assert form.fieldGrowthPolicy() == QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
 
 
-def test_chain_rpc_dialog_fields_span_the_dialog_on_mac(qtbot, monkeypatch, mac_style):
+@pytest.mark.parametrize(
+    "native",
+    [
+        pytest.param(False, id="proxy"),
+        pytest.param(
+            True,
+            id="cocoa",
+            marks=pytest.mark.skipif(
+                os.environ.get("QT_QPA_PLATFORM") != "cocoa",
+                reason="run with QT_QPA_PLATFORM=cocoa to test native macOS layout",
+            ),
+        ),
+    ],
+)
+def test_chain_rpc_dialog_fields_span_the_dialog_on_mac(qtbot, monkeypatch, mac_style, native):
     """The reported dialog: both its forms' line edits fill the width."""
     monkeypatch.setattr(cl, "lookup", lambda cid: None)
     monkeypatch.setattr(cl, "probe_rpc", lambda *a, **k: (True, 10.0, None))
     chain = SimpleNamespace(name="Ethereum", chain_id=1, rpc_url="")
     dlg = ChainRpcDialog(chain)
-    dlg.setStyle(mac_style)
+    if native:
+        assert QGuiApplication.platformName() == "cocoa"
+    else:
+        dlg.setStyle(mac_style)
+    dlg.resize(640, 300)
     qtbot.addWidget(dlg)
     dlg.show()
     qtbot.waitExposed(dlg)

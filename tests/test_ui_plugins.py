@@ -4619,10 +4619,19 @@ class TestEventPreviewTab:
         FieldsStayAtSizeHint + AlignHCenter, so the word-wrapping fee wrapped
         into that tiny field and rendered as a bare, centered "≈". Pin the
         growing + left-aligned behaviour so the estimate shows everywhere."""
+        import os
+
         from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
         from PySide6.QtWidgets import QFormLayout
         _, started = self._started()
         dlg = self._sign(qtbot, started)
+        if os.environ.get("QT_QPA_PLATFORM") == "cocoa":
+            assert QGuiApplication.platformName() == "cocoa"
+        dlg.show()
+        qtbot.waitExposed(dlg)
+        assert dlg.max_total_lbl.text() == "—"
+
         dlg._on_gas_suggested({
             "base_fee": 20_000_000_000, "estimated_gas": 21000, "gas": 21000,
             "max_fee_per_gas": 25_000_000_000,
@@ -4631,6 +4640,12 @@ class TestEventPreviewTab:
         fee = dlg.max_total_lbl.text()
         assert fee.startswith("≈") and "ETH" in fee \
             and any(c.isdigit() for c in fee), fee   # a real value, not a bare "≈"
+
+        label = dlg.max_total_lbl
+        assert label.isVisible()
+        qtbot.waitUntil(
+            lambda: label.contentsRect().width() >= label.fontMetrics().horizontalAdvance(fee)
+        )
 
         def _form_of(target):
             for form in dlg.findChildren(QFormLayout):

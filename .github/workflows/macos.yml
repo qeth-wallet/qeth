@@ -31,6 +31,9 @@ on:
       - 'uv.lock'
       - 'dist/macos/**'
 
+env:
+  UV_PYTHON: "3.15"
+
 jobs:
   tests:
     runs-on: macos-15
@@ -51,7 +54,7 @@ jobs:
       # --all-extras covers bundled (PySide6) + simulate + frame + qr; the dev
       # group (pytest, ruff, mypy, hypothesis) comes in by default.
       - name: Install
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: Versions under test
         run: |
@@ -64,6 +67,15 @@ jobs:
       # by the addopts default.
       - name: Test suite
         run: uv run pytest -q
+
+      - name: Test native Cocoa behavior
+        env:
+          QT_QPA_PLATFORM: cocoa
+        run: |
+          uv run --locked pytest -q \
+            'tests/test_dialog.py::test_chain_rpc_dialog_fields_span_the_dialog_on_mac[cocoa]' \
+            tests/test_ui_plugins.py::TestEventPreviewTab::test_expected_fee_field_grows_for_async_value \
+            tests/test_signer_shutdown.py
 
       # Informational: the same static checks the suite already gates on, run
       # standalone so a failure reads as "lint/types" rather than a test id.
@@ -235,7 +247,7 @@ jobs:
           # Pure-Python packages live in the embedded PYZ, not on disk, so
           # check the archive rather than the filesystem: `eth` is py-evm,
           # whose absence would silently cost the pre-broadcast preview.
-          uv run --with pyinstaller python -m PyInstaller.utils.cliutils.archive_viewer \
+          uv run --locked --no-dev --group macos-build python -m PyInstaller.utils.cliutils.archive_viewer \
             --list --recursive "$APP/Contents/MacOS/qeth" > /tmp/pyz.txt
           for mod in web3 "eth\." qeth.ledger_app trezorlib; do
             grep -q "'$mod" /tmp/pyz.txt \
@@ -283,20 +295,23 @@ jobs:
           done
           ls -lh dist/macos/out/*.dmg
 
-      # Prove the round-trip: mount the image and re-verify the signature of
-      # the bundle INSIDE it. That is what a downloader actually runs, and it
-      # is exactly the check the raw-directory artifact would have failed.
-      - name: Verify the image round-trips
+      # Run each mounted app to test the same frozen runtime we distribute.
+      - name: Verify the images and run packaged RPC checks
         run: |
           set -euo pipefail
           for v in qeth-macos qeth-verify-macos; do
-            MNT=$(mktemp -d)
-            hdiutil attach "dist/macos/out/$v.dmg" -mountpoint "$MNT" -nobrowse -quiet
-            codesign --verify --deep --strict "$MNT/$v.app"
-            find "$MNT/$v.app" -type l | wc -l | xargs echo "$v symlinks preserved:"
-            hdiutil detach "$MNT" -quiet
+            (
+              MNT=$(mktemp -d)
+              hdiutil attach "dist/macos/out/$v.dmg" -mountpoint "$MNT" -nobrowse -quiet
+              trap 'hdiutil detach "$MNT" -quiet && rmdir "$MNT"' EXIT
+              codesign --verify --deep --strict "$MNT/$v.app"
+              find "$MNT/$v.app" -type l | wc -l | xargs echo "$v symlinks preserved:"
+              uv run --no-project python dist/macos/smoke.py "$MNT/$v.app"
+              hdiutil detach "$MNT" -quiet
+              trap - EXIT
+              rmdir "$MNT"
+            )
           done
-          echo "disk images verified"
 
       # Notarize the disk images and staple the ticket so it validates offline.
       # notarytool authenticates with an App Store Connect API key — no Apple ID

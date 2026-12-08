@@ -39,6 +39,30 @@ def test_invalid_fps_rejected(fps):
         FrameDeadline(fps)
 
 
+@pytest.mark.parametrize(
+    ("message_size", "fps", "dense", "interval_ms"),
+    [(2_000, None, False, 167), (30_000, None, True, 400), (30_000, 10, True, 100)],
+)
+def test_animation_schedules_frame_by_symbol_density(
+    qtbot, message_size, fps, dense, interval_ms
+):
+    widget = QRWidget()
+    qtbot.addWidget(widget)
+    animation = QRAnimation(
+        widget, frame_source("eth-sign-request", bytes(message_size)), fps=fps
+    )
+    try:
+        with qtbot.waitSignal(animation.displayed) as first:
+            pass
+        frame = first.args[0]
+        assert not frame.static
+        assert (frame.image.width() >= 77) == dense
+        # The floating-point deadline can round up by one millisecond.
+        assert interval_ms <= animation.timer.interval() <= interval_ms + 1
+    finally:
+        animation.stop()
+
+
 def test_worker_is_bounded_and_cancelled_with_full_queue(qtbot):
     calls = []
     source = frame_source("eth-sign-request", bytes(2000))

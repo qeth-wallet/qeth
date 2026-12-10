@@ -162,7 +162,7 @@ def test_confirmation_feeds_incoming_token_to_notifier(qtbot, tmp_qeth):
     """A confirmed tx of ours feeds its receipt's incoming ERC-20 Transfers into
     the same on_transfer_seen path the ws watcher uses — so a swap's received
     token still notifies when the ws Transfer-log sub missed it — carrying
-    tx_hash+log_index so the two sources dedup to one notification."""
+    tx_hash so the two sources dedup to one notification."""
     from types import SimpleNamespace
     from unittest.mock import Mock
     from qeth.plugins.transactions import TransactionsPlugin
@@ -181,7 +181,7 @@ def test_confirmation_feeds_incoming_token_to_notifier(qtbot, tmp_qeth):
     chain = SimpleNamespace(chain_id=1, symbol="ETH", name="Ethereum")
     plugin._notify_receipt_transfers(chain, viewer, [log])
     tokens.on_transfer_seen.assert_called_once_with(
-        chain, viewer, usdc, other, False, 1000, tx_hash="0xfeed", log_index=2)
+        chain, viewer, usdc, other, False, 1000, tx_hash="0xfeed")
 
 
 class TestNonListedTokenSymbols:

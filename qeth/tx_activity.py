@@ -113,18 +113,17 @@ def transfer_legs_from_logs(
 @dataclass(frozen=True)
 class TransferRow:
     """One ERC-20 Transfer touching the viewer — the notification path's view of
-    a receipt/ws log (counterparty + value + where it sits, for dedup)."""
+    a receipt/ws log (counterparty + value + parent tx, for dedup)."""
     token: str            # lowercased ERC-20 address
     counterparty: str     # lowercased other party
     outgoing: bool
     value: int
     tx_hash: str          # lowercased 0x hash of the parent tx
-    log_index: int | None
 
 
 def transfers_touching(logs: object, viewer: str) -> list[TransferRow]:
     """Every ERC-20 Transfer in ``logs`` that ``viewer`` sent or received, with
-    the counterparty / value / (tx, log-index) — so the notification path can
+    the counterparty / value / parent tx — so the notification path can
     surface an arrival from a confirmed tx's receipt and dedup it against the ws
     Transfer-log watcher. Same Mapping shape as ``transfer_legs_from_logs``;
     malformed logs are skipped."""
@@ -149,15 +148,9 @@ def transfers_touching(logs: object, viewer: str) -> list[TransferRow]:
             value = int(_hexstr(log.get("data")), 16)
         except (ValueError, TypeError):
             value = 0
-        li = log.get("logIndex")
-        try:
-            log_index = (int(li, 16) if isinstance(li, str)
-                         else int(li) if li is not None else None)
-        except (ValueError, TypeError):
-            log_index = None
         rows.append(TransferRow(
             token, to if outgoing else frm, outgoing, value,
-            _hexstr(log.get("transactionHash")).lower(), log_index))
+            _hexstr(log.get("transactionHash")).lower()))
     return rows
 
 

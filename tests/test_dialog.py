@@ -15,8 +15,7 @@ from PySide6.QtWidgets import (
     QFormLayout, QLineEdit, QProxyStyle, QStyle, QVBoxLayout,
 )
 
-import qeth.chainlist as cl
-from qeth.chain_rpc_dialog import ChainRpcDialog
+from qeth.chain_rpc_dialog import ChainRpcDialog, _ChainlistLoader, _UrlProbeWorker
 from qeth.dialog import Dialog
 
 
@@ -92,8 +91,11 @@ def test_an_explicit_policy_is_left_alone(qtbot, mac_style):
 )
 def test_chain_rpc_dialog_fields_span_the_dialog_on_mac(qtbot, monkeypatch, mac_style, native):
     """The reported dialog: both its forms' line edits fill the width."""
-    monkeypatch.setattr(cl, "lookup", lambda cid: None)
-    monkeypatch.setattr(cl, "probe_rpc", lambda *a, **k: (True, 10.0, None))
+    # Don't start the loader / URL probe: a stubbed qeth.chainlist.lookup is
+    # undone at teardown, and a thread that only reaches run() after that
+    # fetches chainid.network for real (see test_chain_rpc_dialog._dialog).
+    monkeypatch.setattr(_ChainlistLoader, "start", lambda self: None)
+    monkeypatch.setattr(_UrlProbeWorker, "start", lambda self: None)
     chain = SimpleNamespace(name="Ethereum", chain_id=1, rpc_url="")
     dlg = ChainRpcDialog(chain)
     if native:

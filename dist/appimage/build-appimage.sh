@@ -44,6 +44,11 @@ dnf install -y -q \
 # libusbx on the AlmaLinux 9 base of manylinux_2_34, libusb1 on newer Fedoras.
 dnf install -y -q libusbx >/dev/null 2>&1 || dnf install -y -q libusb1 >/dev/null 2>&1 \
     || { echo "FATAL: no libusb-1.0 package in the container"; exit 1; }
+# libva for the camera: since PySide6 6.12.1, libQt6Multimedia itself hard-links
+# libva.so.2 + libva-drm.so.2 (DT_NEEDED; it imports only vaErrorStr), so without
+# them QtMultimedia doesn't load at all. Bundled like libpulse. Capture doesn't
+# need VA-API: without a usable host driver ffmpeg just decodes in software.
+dnf install -y -q libva >/dev/null 2>&1 || { echo "FATAL: no libva package in the container"; exit 1; }
 
 # 2. A relocatable CPython from the container ($ORIGIN-relative RPATH, so it
 #    runs from anywhere once PYTHONHOME points at it).

@@ -17,7 +17,7 @@ if sys.version_info >= (3, 15):
 
     setattr(concurrent.futures, "ThreadPoolExecutor", ThreadPoolExecutor)
 
-__version__ = "0.27.1"
+__version__ = "0.27.2"
 
 # PySide6 accepts C++ type names as strings in ``Signal(...)`` declarations;
 # ``"qulonglong"`` marshals a chain id through unsigned 64-bit (dapp-added

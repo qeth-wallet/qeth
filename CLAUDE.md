@@ -149,12 +149,12 @@ the Windows run type-checks the win32 branches.
   via `shutil.which`.
 
 `scripts/check.sh` runs ruff + mypy + **ty** (Astral's preview type checker)
-in one shot. ty is **not** a gate (it's 0.0.x); run it for extra signal.
+in one shot. ty is **not** a gate (it was a 0.0.x preview when adopted); run it for extra signal.
 It doesn't follow `include-system-site-packages` into the system PySide6, so
 the script injects that path (derived from PySide6's location) — without it
 ty floods ~100 phantom unresolved-import errors. Checked that way the
-package is **not** ty-clean: there's a standing baseline of ~25 diagnostics
-(ty 0.0.104, 2026-11) — mostly ty not narrowing `object`-typed values
+package is **not** ty-clean: there's a standing baseline of ~27 diagnostics
+(ty 1.3.0, 2026-12) — mostly ty not narrowing `object`-typed values
 (multicall results' `.success`/`.value`, `object` callables), plus a few
 one-offs and findings from third-party stubs (PySide6 `QtCore.pyi`,
 zxing-cpp). mypy accepts all of it. Treat a jump above that baseline as the

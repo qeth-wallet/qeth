@@ -2,11 +2,16 @@ import sys
 from typing import Any
 
 if sys.version_info >= (3, 15):
-    # asyncio uses this public attribute for its default executor, including
-    # the one that resolves RPC hostnames. Python 3.15 binds it lazily.
-    # PyInstaller can leave the proxy unresolved even after attribute access,
-    # and shiboken6 can prevent later resolution by replacing __import__.
-    # Import the concrete class and bind it before Qt loads.
+    # Python 3.15 binds concurrent.futures' executors as lazy imports (PEP
+    # 810), and once shiboken6 (PySide6 6.12) has replaced builtins.__import__
+    # the lazy object no longer resolves. asyncio's default executor is
+    # `concurrent.futures.ThreadPoolExecutor(...)`, so run_in_executor — and
+    # with it getaddrinfo, i.e. every aiohttp DNS lookup — fails with
+    # "'lazy_import' object is not callable". Touching the attribute resolves
+    # it only while Qt isn't loaded yet, and a PyInstaller app loads Qt FIRST:
+    # its PySide6 runtime hook imports PySide6.QtCore before the entry script.
+    # So import the concrete class from its submodule (an eager import) and
+    # bind it, which works whichever was imported first.
     import concurrent.futures
     from concurrent.futures.thread import ThreadPoolExecutor
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow
@@ -223,14 +224,22 @@ def test_about_to_quit_restores_both_previous_handlers(qtbot):
         timer.deleteLater()
 
 
-def test_asyncio_executor_survives_the_qt_import():
+@pytest.mark.parametrize("imports", [
+    pytest.param("qeth, PySide6.QtCore", id="qeth-first"),
+    # A PyInstaller app: its PySide6 runtime hook imports QtCore before the
+    # entry script, so shiboken6 has replaced __import__ by the time qeth's
+    # __init__ runs. Merely touching the attribute (the 0.27.1 fix) passed
+    # the qeth-first case and failed this one.
+    pytest.param("PySide6.QtCore, qeth", id="qt-first-frozen"),
+])
+def test_asyncio_executor_survives_the_qt_import(imports):
     """Python 3.15 binds concurrent.futures' ThreadPoolExecutor lazily, and
     once shiboken6 has replaced __import__ the lazy object never resolves —
     asyncio's run_in_executor (every aiohttp DNS lookup) then fails.
-    qeth/__init__ binds the concrete executor first. Checked in a fresh interpreter started
-    the way every entry point starts: qeth, then Qt. A no-op before 3.15."""
+    qeth/__init__ binds the concrete executor. Checked in a fresh interpreter
+    in both import orders an entry point can produce. A no-op before 3.15."""
     code = (
-        "import qeth, PySide6.QtCore, asyncio, concurrent.futures\n"
+        f"import {imports}, asyncio, concurrent.futures\n"
         "from concurrent.futures.thread import ThreadPoolExecutor\n"
         "assert concurrent.futures.ThreadPoolExecutor is ThreadPoolExecutor\n"
         "async def main():\n"

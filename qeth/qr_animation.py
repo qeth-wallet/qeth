@@ -18,6 +18,8 @@ from .qr.multipart import MAX_FRAGMENTS, _split_part
 from .qr_widget import QRWidget, image_from_pixels, qr_pixels, ur_animation_version
 
 TARGET_FPS = 6.0
+DENSE_FPS = 2.5
+DENSE_QR_SIDE = 77  # QR version 13: 69 modules plus the 4-module border on both sides.
 PREPARED_FRAMES = 4
 
 
@@ -159,12 +161,14 @@ class QRAnimation(QObject):
         widget: QRWidget,
         next_frame: Callable[[], str],
         *,
-        fps: float = TARGET_FPS,
+        fps: float | None = None,
         fixed_version: bool = True,
     ):
         super().__init__(widget)
         self._widget = widget
-        self._deadline = FrameDeadline(fps)
+        # A supplied rate keeps diagnostic trials at their requested cadence.
+        self._adaptive_cadence = fps is None
+        self._deadline = FrameDeadline(TARGET_FPS if fps is None else fps)
         self._preparer = FramePreparer(next_frame, fixed_version=fixed_version)
         self._stopped = False
         self.shown: PreparedFrame | None = None
@@ -207,6 +211,9 @@ class QRAnimation(QObject):
         self._widget.set_image(frame.image)
         self.shown = frame
         now = time.monotonic()
+        if self._adaptive_cadence:
+            fps = DENSE_FPS if frame.image.width() >= DENSE_QR_SIDE else TARGET_FPS
+            self._deadline.period = 1 / fps
         self._deadline.displayed(now)
         if not frame.static:
             self.timer.start(self._deadline.delay_ms(now))

@@ -17,6 +17,23 @@ interpreter and the locked `macos-build`, `bundled`, and `qr` dependency sets.
 It writes all output under `dist/macos/out/`. The result is ad-hoc signed for
 local use, not Developer ID-signed or notarized for distribution.
 
+## Verify an app from a mounted disk image
+
+The macOS workflow runs the Python 3.15 bundle against a loopback RPC fixture
+and checks that OpenSSL uses the bundled CA file. To run this check locally,
+mount either disk image and pass its app to the probe:
+
+```sh
+uv run --no-project python dist/macos/smoke.py /Volumes/qeth-macos/qeth-macos.app
+```
+
+Normal qeth launches honor `SSL_CERT_FILE`, and the smoke test deliberately
+sets it to an external CA file to confirm that the package check fails.
+
+For a hardware check, use the mounted app on a Mac with a camera. Open the QR
+scanner, allow access if macOS asks, and scan a test QR code. Connect a Ledger
+or Trezor over USB and confirm that qeth can show an address from the device.
+
 ## Signing and notarization (optional, CI)
 
 The bundle CI builds is **ad-hoc signed**: usable, but macOS quarantines it on

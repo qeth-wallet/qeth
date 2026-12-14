@@ -3,20 +3,23 @@
 
 def test_quit_releases_signing_workers_waiting_for_gui_callbacks():
     """Use a subprocess so a regression cannot deadlock the test runner."""
+    import os
     import subprocess
     import sys
     import textwrap
 
     script = textwrap.dedent('''
+        import sys
         from threading import Event
         from types import SimpleNamespace
-        from PySide6.QtCore import QThread, Qt
-        from PySide6.QtWidgets import QApplication, QWidget
         from qeth.signer_interaction import DialogInteraction
         from qeth.signing import SignerError
         from qeth.ui import MainWindow
+        from PySide6.QtCore import QThread, Qt
+        from PySide6.QtWidgets import QApplication, QWidget
 
         app = QApplication([])
+        assert app.platformName() == sys.argv[1]
         class Window(QWidget):
             _join_workers = MainWindow._join_workers
             _SHUTDOWN_JOIN_S = 0.1
@@ -54,8 +57,12 @@ def test_quit_releases_signing_workers_waiting_for_gui_callbacks():
         assert prompts == []
         print("shutdown completed")
     ''')
+    platform = os.environ.get("QT_QPA_PLATFORM", "offscreen")
     completed = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=10,
+        [sys.executable, "-c", script, platform],
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "shutdown completed" in completed.stdout

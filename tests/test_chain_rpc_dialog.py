@@ -3,15 +3,18 @@ red/green line that probes a typed/pasted RPC before the user commits it."""
 
 from types import SimpleNamespace
 
-import qeth.chainlist as cl
-from qeth.chain_rpc_dialog import ChainRpcDialog
+from qeth.chain_rpc_dialog import ChainRpcDialog, _ChainlistLoader, _UrlProbeWorker
 
 
 def _dialog(qtbot, monkeypatch, rpc_url=""):
-    # Keep construction hermetic: the chainlist loader and the URL probe both
-    # go through qeth.chainlist, so stub it. Empty rpc_url → no probe on open.
-    monkeypatch.setattr(cl, "lookup", lambda cid: None)
-    monkeypatch.setattr(cl, "probe_rpc", lambda *a, **k: (True, 10.0, None))
+    # Keep construction hermetic: never start the chainlist loader or the URL
+    # probe (these tests call the handlers directly). Stubbing
+    # qeth.chainlist.lookup instead was a race: the threads import it when
+    # run() starts, and the loader is parented to the QApplication, so on a
+    # busy runner run() could start after teardown undid the stub and fetch
+    # chainid.network for real during a later test.
+    monkeypatch.setattr(_ChainlistLoader, "start", lambda self: None)
+    monkeypatch.setattr(_UrlProbeWorker, "start", lambda self: None)
     chain = SimpleNamespace(name="Ethereum", chain_id=1, rpc_url=rpc_url)
     dlg = ChainRpcDialog(chain)
     qtbot.addWidget(dlg)

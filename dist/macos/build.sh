@@ -15,7 +15,7 @@ cd "$qeth_repo_root"
 # there: it's only the Frame-export import path, and it drags in Rust-built
 # cryptography. `trezor` is trezorlib for Trezor hardware wallets; its libusb
 # dylib is bundled by qeth.spec (from Homebrew's libusb).
-exec uv run --isolated --no-dev \
+exec uv run --locked --isolated --no-dev \
     --extra bundled --extra simulate --extra qr --extra trezor --group macos-build \
     pyinstaller --noconfirm --clean \
     --distpath=dist/macos/out --workpath=dist/macos/out/build \

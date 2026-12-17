@@ -2,6 +2,7 @@
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QSystemTrayIcon, QToolButton
 
 from qeth.chain_rpc_dialog import ChainRpcDialog, _ChainlistLoader, _UrlProbeWorker
@@ -17,18 +18,39 @@ def idle_probes(monkeypatch):
 def test_settings_button_has_clear_label_and_stays_available(mainwindow):
     button = mainwindow.settings_btn
     assert button.text().replace("&", "") == "Settings"
-    assert button.toolTip() == "Settings"
+    shortcut = QKeySequence("Ctrl+,").toString(QKeySequence.SequenceFormat.NativeText)
+    assert button.toolTip() == f"Settings ({shortcut})"
     assert button.accessibleName() == "Settings"
     assert button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
     assert mainwindow.right_slot._corner.itemAt(0).widget() is button
     assert [
-        b for b in mainwindow.findChildren(QToolButton) if b.toolTip() == "Settings"
+        b for b in mainwindow.findChildren(QToolButton) if b.accessibleName() == "Settings"
     ] == [button]
     mainwindow.right_slot.set_active(mainwindow.ens_plugin)
     assert mainwindow.chain_combo.isHidden()
     assert not button.isHidden()
     mainwindow.right_slot.set_active(mainwindow.tokens_plugin)
     assert not button.isHidden()
+
+
+def test_settings_shortcut_opens_dialog(qtbot, mainwindow, monkeypatch, idle_probes):
+    opened = []
+
+    def reject_dialog(dialog):
+        opened.append(dialog.windowTitle())
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(ChainRpcDialog, "exec", reject_dialog)
+    mainwindow.show()
+    mainwindow.activateWindow()
+    qtbot.waitUntil(mainwindow.isActiveWindow)
+    window = mainwindow.windowHandle()
+    qtbot.keyClick(window, Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier)
+    # QtTest keeps the last event's modifiers in the shared QApplication.
+    qtbot.keyRelease(window, Qt.Key.Key_Control)
+
+    assert opened == ["Settings"]
 
 
 @pytest.mark.parametrize("accepted", [True, False])

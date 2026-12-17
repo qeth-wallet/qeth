@@ -1,11 +1,9 @@
 """System tray icon for qeth.
 
 When the platform exposes a system tray, minimising the main
-window redirects to the tray: the window is hidden (so it drops
-out of the taskbar entirely) and the tray icon becomes the only
-on-screen affordance until the user brings it back. Left-click
-the tray icon to toggle visibility; right-click for a Show / Hide
-/ Exit menu.
+window usually hides it in the tray. macOS keeps native Dock
+minimisation so reopening the app can restore the window. Left-click
+the tray icon to toggle visibility; right-click for the window menu.
 
 If no system tray is available (some GNOME setups without an
 AppIndicator extension, headless sessions, …) ``install_tray``
@@ -17,6 +15,8 @@ we ever want "close also hides", that becomes another opt-in.
 """
 
 from __future__ import annotations
+
+import sys
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -39,13 +39,17 @@ class _TrayController(QObject):
         super().__init__(window)
         self._app = app
         self._win = window
+        # Hiding a window during native minimisation can leave a blank
+        # frame when macOS reopens the app from Finder or the Dock.
+        self._minimize_to_tray = sys.platform != "darwin"
 
         self.tray = QSystemTrayIcon(app.windowIcon(), self)
         self.tray.setToolTip("qeth — Ethereum wallet")
 
         menu = QMenu()
         self._show_act = menu.addAction("Show", self._show)
-        self._hide_act = menu.addAction("Hide", self._hide)
+        hide_label = "Hide" if self._minimize_to_tray else "Minimize"
+        self._hide_act = menu.addAction(hide_label, self._hide)
         menu.addSeparator()
         # Checkable toggle for the sent/received desktop notifications, backed
         # by the store flag (persisted). The tray is where notifications live,
@@ -71,7 +75,8 @@ class _TrayController(QObject):
         self.tray.activated.connect(self._on_activated)
         self.tray.show()
 
-        window.installEventFilter(self)
+        if self._minimize_to_tray:
+            window.installEventFilter(self)
 
     # --- notifications ----------------------------------------
 
@@ -151,7 +156,10 @@ class _TrayController(QObject):
         self._win.activateWindow()
 
     def _hide(self) -> None:
-        self._win.hide()
+        if self._minimize_to_tray:
+            self._win.hide()
+        else:
+            self._win.showMinimized()
 
     def _refresh_menu_state(self) -> None:
         visible = self._is_user_visible()

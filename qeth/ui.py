@@ -11,7 +11,9 @@ import random
 from PySide6.QtCore import (
     QByteArray, QEvent, QObject, QRect, QSize, Qt, QThread, QTimer,
 )
-from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPalette, QPen
+from PySide6.QtGui import (
+    QColor, QIcon, QKeyEvent, QKeySequence, QPainter, QPalette, QPen, QShortcut,
+)
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QLabel, QMainWindow, QSplitter, QStatusBar,
     QStyle, QStyledItemDelegate, QStyleOption, QStyleOptionViewItem,
@@ -382,7 +384,13 @@ class MainWindow(QMainWindow):
         """One labeled entry point for chain and application preferences."""
         from PySide6.QtWidgets import QToolButton
         btn = QToolButton()
-        _apply_gear_icon(btn, "Settings")
+        # Qt maps Ctrl to Command on macOS.
+        key = QKeySequence("Ctrl+,")
+        shortcut = QShortcut(key, self)
+        shortcut.setAutoRepeat(False)
+        shortcut.activated.connect(self.show_settings)
+        shortcut_label = key.toString(QKeySequence.SequenceFormat.NativeText)
+        _apply_gear_icon(btn, f"Settings ({shortcut_label})")
         btn.setText("&Settings")
         btn.setAccessibleName("Settings")
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)

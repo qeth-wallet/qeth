@@ -9,7 +9,7 @@ survives, the refactor is fine.
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QApplication, QPushButton, QTabBar,
+    QApplication, QDialog, QPushButton, QTabBar,
 )
 
 from qeth.chains import DEFAULT_CHAINS
@@ -121,6 +121,32 @@ def test_right_slot_has_one_settings_button(mainwindow):
     assert corner.itemAt(0).widget() is mainwindow.settings_btn
     assert mainwindow.settings_btn.text().replace("&", "") == "Settings"
     assert mainwindow.right_slot._bottom.count() == 3  # actions, stretch, chain
+
+
+def test_settings_shortcut_opens_dialog(qtbot, mainwindow, monkeypatch):
+    from qeth import chain_rpc_dialog
+
+    opened = []
+
+    class FakeSettingsDialog:
+        def __init__(self, chain, *, parent, **kwargs):
+            opened.append(parent)
+
+        def exec(self):
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(chain_rpc_dialog, "ChainRpcDialog", FakeSettingsDialog)
+
+    mainwindow.show()
+    mainwindow.activateWindow()
+    qtbot.waitUntil(mainwindow.isActiveWindow)
+    qtbot.keyClick(
+        mainwindow.windowHandle(), Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier,
+    )
+    # QtTest keeps the last event's modifiers in the shared QApplication.
+    qtbot.keyRelease(mainwindow.windowHandle(), Qt.Key.Key_Control)
+
+    assert opened == [mainwindow]
 
 
 def test_switching_tab_swaps_visible_panel(qtbot, mainwindow):

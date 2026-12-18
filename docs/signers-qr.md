@@ -131,11 +131,9 @@ BC-UR library vs. implementing the (well-specified) registry CBOR ourselves.
   to (`Store.qr_exchange_size`, via the dialog's `set_size_memory` hook
   MainWindow wires): how big a QR suits a wallet's camera is tuned once.
   Bounded by the desktop. Each pane centers square content (QR or 1:1 camera
-  view) in its available space. The QR pane is white edge to edge and the code
-  (with its 4-module quiet zone) covers at most `QR_FILL` (¾) of it
-  (`QRWidget(fill=…)`), keeping the frame, captions and the moving camera image
-  off the code; the margin gives way before the code would stop fitting at one
-  pixel per module. Spacing is the house
+  view) in its available space. Static and animated QR codes fill as much of
+  the white QR pane as whole-pixel scaling allows, including the quiet zone.
+  Spacing is the house
   rhythm: caption↔pane is `item_spacing` (within a paragraph), the between-column
   gap is `group_spacing` (two distinct groups). The shared `QRWidget` caches a
   one-pixel-per-module source and fits it using **whole physical pixels per
@@ -257,5 +255,5 @@ ends at the operator's keypress, so it includes manual reaction time.
 
 Physical results include one short framing pair favoring fixed version, which
 the operator chose to retain. No rate is yet established as faster on hardware.
-The diagnostic draws the code with the signing pane's `QR_FILL` margin, so its
-`--qr-size` is the pane, not the code.
+The diagnostic uses the same full-pane scaling as the signing dialog.
+`--qr-size` sets the pane size.

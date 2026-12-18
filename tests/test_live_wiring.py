@@ -111,9 +111,9 @@ def test_update_live_account_and_balance_dirty_relay(qtbot, monkeypatch):
     tokens.on_native_balance.assert_called_once_with(gnosis, "0xabc", 5 * 10**18, 42)
 
     plugin._on_transfer_seen(gnosis, "0xabc", "0xtok", "0xcp", False, 7,
-                             "0xhash", 3)
+                             "0xhash")
     tokens.on_transfer_seen.assert_called_once_with(
-        gnosis, "0xabc", "0xtok", "0xcp", False, 7, tx_hash="0xhash", log_index=3)
+        gnosis, "0xabc", "0xtok", "0xcp", False, 7, tx_hash="0xhash")
 
 
 def _chain_ns(chain_id=1, symbol="ETH", name="Ethereum"):
@@ -175,33 +175,95 @@ def test_on_transfer_seen_filters_scam_and_zero(qtbot, tmp_qeth, monkeypatch):
     assert tp.host.notify.call_count == 1
 
 
-def test_on_transfer_seen_dedupes_across_sources(qtbot, monkeypatch):
-    """The same arrival can surface twice — the ws Transfer-log watcher and our
-    tx-confirmation receipt scan — keyed by (chain, tx, log index). Only the
-    FIRST notifies; a later duplicate is a no-op regardless of 0x/case. A
-    different log (or no tx hash) still notifies."""
+def _notifying_tokens_plugin(monkeypatch):
     from qeth.plugins.tokens import TokensPlugin
     tp = TokensPlugin(Mock())
     tp.host = Mock()
     monkeypatch.setattr(tp._token_metadata, "get",
                         lambda cid, c: {"symbol": "USDC", "decimals": 6})
+    return tp
+
+
+def test_on_transfer_seen_dedupes_across_sources(qtbot, monkeypatch):
+    """The same arrival can surface twice — the ws Transfer-log watcher and our
+    tx-confirmation receipt scan — keyed by the tx and what the event says
+    (token, from, to, value). Only the FIRST notifies; a later duplicate is a
+    no-op regardless of 0x/case. A different transfer (or no tx hash) still
+    notifies."""
+    tp = _notifying_tokens_plugin(monkeypatch)
     ch = _chain_ns()
 
-    tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 2_000_000,
-                        tx_hash="0xABC", log_index=4)
+    tp.on_transfer_seen(ch, "0xme", "0xTok", "0xFrom", False, 2_000_000,
+                        tx_hash="0xABC")
     assert tp.host.notify.call_count == 1
-    # same event from the other source, hash differently cased / unprefixed
-    tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 2_000_000,
-                        tx_hash="abc", log_index=4)
+    # same event from the other source, hash / addresses cased differently
+    tp.on_transfer_seen(ch, "0xME", "0xtok", "0xfrom", False, 2_000_000,
+                        tx_hash="abc")
     assert tp.host.notify.call_count == 1          # deduped
-    # a different log in the same tx → a distinct arrival, notifies
+    # another transfer in the same tx: other amount, token or sender
+    tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 3_000_000,
+                        tx_hash="0xabc")
+    tp.on_transfer_seen(ch, "0xme", "0xtok2", "0xfrom", False, 2_000_000,
+                        tx_hash="0xabc")
+    tp.on_transfer_seen(ch, "0xme", "0xtok", "0xother", False, 2_000_000,
+                        tx_hash="0xabc")
+    assert tp.host.notify.call_count == 4
+    # the same transfer in another tx is another arrival
     tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 2_000_000,
-                        tx_hash="0xabc", log_index=5)
-    assert tp.host.notify.call_count == 2
+                        tx_hash="0xdef")
+    assert tp.host.notify.call_count == 5
     # no tx hash → can't dedup, so it always notifies (never silently drops)
     tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 2_000_000)
     tp.on_transfer_seen(ch, "0xme", "0xtok", "0xfrom", False, 2_000_000)
-    assert tp.host.notify.call_count == 4
+    assert tp.host.notify.call_count == 7
+
+
+def test_transfer_between_own_accounts_notifies_once(qtbot, monkeypatch):
+    """A sends to B, both the user's: A's confirmation receipt reports it as
+    outgoing, the ws log for the on-screen B as incoming. One event, one
+    notification — direction is a point of view, not part of the event."""
+    tp = _notifying_tokens_plugin(monkeypatch)
+    ch = _chain_ns()
+    tp.on_transfer_seen(ch, "0xaaa", "0xtok", "0xbbb", True, 5, tx_hash="0x1")
+    tp.on_transfer_seen(ch, "0xbbb", "0xtok", "0xaaa", False, 5, tx_hash="0x1")
+    assert tp.host.notify.call_count == 1
+
+
+def test_erigon_fresh_receipt_log_index_does_not_double_notify(qtbot, monkeypatch):
+    """The reported bug, end to end through both real decoders. Erigon 3.5.2
+    answers eth_getTransactionReceipt for a just-mined block with log indices
+    shifted by hundreds (log 0 as 718) — when the confirmation scan reads it —
+    while the ws log carries the right one. Keyed on logIndex, every token
+    transfer of ours notified twice."""
+    import asyncio
+    from qeth.plugins.transactions.live_watcher import LiveWatcher, TRANSFER_TOPIC0
+    tp = _notifying_tokens_plugin(monkeypatch)
+    plugin = TransactionsPlugin()
+    plugin.host = SimpleNamespace(plugin=lambda pid: tp if pid == "tokens" else None)
+    me = "0x" + "ac" * 20
+    sender = "0x" + "11" * 20
+    usdc = "0xA0b86991c6218b36c1D19D4a2e9Eb0cE3606eB48"
+    tx = "0x" + "15" * 32
+
+    def transfer_log(log_index):
+        return {"address": usdc, "data": "0x" + f"{2_500_000:064x}",
+                "topics": [TRANSFER_TOPIC0, "0x" + "00" * 12 + sender[2:],
+                           "0x" + "00" * 12 + me[2:]],
+                "transactionHash": tx, "logIndex": log_index,
+                "blockNumber": "0x195e7a0"}
+
+    class _W3:   # answers the watcher's balance re-reads over "its ws"
+        async def _req(self, method, params):
+            return {"result": "0x0"}
+        def __init__(self):
+            self.provider = SimpleNamespace(make_request=self._req)
+
+    watcher = LiveWatcher(lambda: [])
+    watcher.transfer_seen.connect(plugin._on_transfer_seen)
+    chain = _chain_ns()
+    asyncio.run(watcher._handle_log(chain, me, transfer_log(0), _W3()))
+    plugin._notify_receipt_transfers(chain, me, [transfer_log("0x2ce")])  # 718
+    assert tp.host.notify.call_count == 1
 
 
 def test_on_native_balance_notifies_received_on_increase(qtbot, monkeypatch):

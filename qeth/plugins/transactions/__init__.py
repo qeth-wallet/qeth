@@ -1745,18 +1745,18 @@ class TransactionsPlugin(Plugin):
 
     def _on_transfer_seen(
         self, chain, account: str, token: str, counterparty: str,
-        outgoing: bool, raw_value, tx_hash: str = "", log_index=None,
+        outgoing: bool, raw_value, tx_hash: str = "",
     ) -> None:
         """A ws Transfer touching the account, decoded (LiveWatcher). Relay to
         TokensPlugin, which formats the amount with the token's symbol/decimals
-        and raises the sent/received desktop notification. tx_hash+log_index let
-        it dedup against the tx-confirmation receipt scan."""
+        and raises the sent/received desktop notification. tx_hash lets it
+        dedup against the tx-confirmation receipt scan."""
         tokens = self.host.plugin("tokens") if self.host else None
         if tokens is not None and hasattr(tokens, "on_transfer_seen"):
             try:
                 tokens.on_transfer_seen(
                     chain, account, token, counterparty, outgoing, raw_value,
-                    tx_hash=tx_hash, log_index=log_index)
+                    tx_hash=tx_hash)
             except Exception:
                 log.exception("on_transfer_seen failed")
 
@@ -2024,7 +2024,7 @@ class TransactionsPlugin(Plugin):
             try:
                 tokens.on_transfer_seen(
                     chain, viewer, row.token, row.counterparty, row.outgoing,
-                    row.value, tx_hash=row.tx_hash, log_index=row.log_index)
+                    row.value, tx_hash=row.tx_hash)
             except Exception:
                 log.exception("receipt transfer notify failed")
 

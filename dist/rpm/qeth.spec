@@ -1,5 +1,5 @@
 Name:           qeth
-Version:        0.25.0
+Version:        0.27.2
 Release:        1%{?dist}
 Summary:        Qt Ethereum wallet with Ledger support and a Frame-compatible JSON-RPC server
 
@@ -26,6 +26,12 @@ ExclusiveArch:  x86_64
 BuildRequires:  python3-devel
 BuildRequires:  python3-pip
 BuildRequires:  gcc
+# A vendored dep without a wheel for this Fedora's python3 is compiled from its
+# sdist. On Fedora 45 (python 3.15) that's hidapi (the Ledger's USB layer): its
+# `hid` module links libusb-1.0 and its `hidraw` module libudev. The runtime
+# libraries are libusb1 (Required below) and systemd-libs (always installed).
+BuildRequires:  pkgconfig(libusb-1.0)
+BuildRequires:  pkgconfig(libudev)
 # System deps present at build time so the --system-site-packages venv treats
 # them as satisfied and pip vendors ONLY what Fedora lacks / pins differently.
 BuildRequires:  python3-pyside6
@@ -33,7 +39,6 @@ BuildRequires:  python3-pydantic
 BuildRequires:  python3-aiohttp
 BuildRequires:  python3-requests
 BuildRequires:  python3-cytoolz
-BuildRequires:  python3-pyserial
 BuildRequires:  python3-pillow
 BuildRequires:  python3-eth-hash
 BuildRequires:  python3-eth-account
@@ -56,7 +61,6 @@ Requires:       python3-pydantic
 Requires:       python3-aiohttp
 Requires:       python3-requests
 Requires:       python3-cytoolz
-Requires:       python3-pyserial
 Requires:       python3-pillow
 Requires:       python3-eth-hash
 Requires:       python3-eth-account
@@ -81,7 +85,7 @@ Recommends:     qt6ct
 qeth is a Qt (PySide6) Ethereum wallet for the Linux desktop with Ledger
 support and a Frame-compatible JSON-RPC server. This package uses the system
 PySide6 and most of the eth stack from Fedora, vendoring only the deps Fedora
-does not ship (web3, ledgereth, …) or whose version web3 pins differently
+does not ship (web3, hidapi, …) or whose version web3 pins differently
 (eth-utils, rlp) into a private directory.
 
 %prep
@@ -104,7 +108,16 @@ python3 -m venv --system-site-packages %{_builddir}/qeth-venv
 
 VENDOR=%{buildroot}%{_prefix}/lib/%{name}/vendor
 install -d "$VENDOR"
-cp -a %{_builddir}/qeth-venv/lib/python*/site-packages/. "$VENDOR/"
+# Both of the venv's site dirs: pure-Python packages go to purelib (lib/...),
+# compiled ones (pycryptodome, cryptography, hidapi, ...) to platlib. On
+# Fedora's python3 platlib is lib64/... — a symlink to lib in a python <= 3.14
+# venv, but a directory of its own from 3.15 (Fedora 45), so copying lib/ alone
+# silently dropped every compiled dep there.
+for sp in $(%{_builddir}/qeth-venv/bin/python -c \
+        'import sysconfig; print(sysconfig.get_path("purelib")); print(sysconfig.get_path("platlib"))' \
+        | sort -u); do
+    cp -a "$sp/." "$VENDOR/"
+done
 # Drop venv/pip bookkeeping — keep qeth + the runtime deps only.
 rm -rf "$VENDOR"/pip "$VENDOR"/pip-*.dist-info \
        "$VENDOR"/setuptools "$VENDOR"/setuptools-*.dist-info \
@@ -135,6 +148,50 @@ install -Dm0644 qeth/assets/logos/qeth-icon-rounded.svg \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.michwill.qeth.svg
 
 %changelog
+* Thu Dec 10 2026 Michael Egorov <michwill@yieldbasis.com> - 0.27.2-1
+- Token notifications: a transfer in your own transaction no longer notifies
+  twice when the node gives it a different position in the receipt than in
+  the live feed (Erigon 3.5); a transfer undone by a reorg no longer notifies
+- Air-gapped signing: the QR code fills its pane, so modules are drawn larger
+
+* Wed Nov 25 2026 Michael Egorov <michwill@yieldbasis.com> - 0.27.1-1
+- The -verify variant bundles Helios 0.12.1: EVM execution under revm's
+  standard memory limit, the OP Stack's Jovian and Karst upgrades
+- Linea leaves verified mode: Helios stopped syncing it and 0.12.1 removes it
+- RPC dialog: says why an endpoint failed (timeout, TLS, DNS, HTTP status),
+  and shows full-width fields on macOS
+
+* Tue Nov 24 2026 Michael Egorov <michwill@yieldbasis.com> - 0.27.0-1
+- Ledger: qeth talks to the Ethereum app itself (ledgereth and its 28
+  dependencies are gone); ERC-20 transfers and approvals show the token and
+  amount, typed messages (EIP-712) are listed field by field, and the ones
+  Ledger describes sign with blind signing off — from token data and filters
+  qeth keeps locally, so no server learns what you sign
+- Trezor: token names and contract-call descriptions (Lido, Aave, ...) come
+  from a local copy of Trezor's signed definitions instead of a download per
+  signature; typed messages with hex amounts sign, and ones the firmware
+  can't hash are refused before the device shows anything
+- Every Ledger and Trezor typed-message signature is checked against the
+  message qeth showed
+- Quitting on SIGTERM stops the Helios light client cleanly
+
+* Sun Nov 15 2026 Michael Egorov <michwill@yieldbasis.com> - 0.26.1-1
+- Wayland: the dock/taskbar shows qeth's icon instead of a generic one (the
+  window now identifies as io.github.michwill.qeth, matching the installed
+  desktop entry, rather than "python3")
+
+* Sun Nov 15 2026 Michael Egorov <michwill@yieldbasis.com> - 0.26.0-1
+- Windows: an installer and a portable zip (not code-signed yet)
+- New packages: Fedora 45 (Python 3.15) and Ubuntu 26.04 (system PySide6)
+- A custom RPC set for a chain is no longer mixed with the public fallback
+  RPCs, over HTTP or WebSocket
+- Quitting while a signing prompt is open no longer hangs
+- A Helios light client that stops following the chain (e.g. after waking on
+  another network) is restarted instead of leaving previews unverified
+- Animated signing QR codes: fixed an intermittent crash/hang
+- Python 3.15 support; Python 3.11 is now the minimum
+- Security: Pillow 13.0.0 (62 advisories, none reachable from qeth)
+
 * Tue Oct 20 2026 Michael Egorov <michwill@yieldbasis.com> - 0.25.0-1
 - Tron network: TRX / TRC-20 balances, discovery, prices and history; send
   with Tron's bandwidth / activation / energy fees; hot-wallet and Trezor

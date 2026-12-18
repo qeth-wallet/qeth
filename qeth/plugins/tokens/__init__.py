@@ -66,6 +66,10 @@ from .wallet_cache import CachedToken, CachedWallet, WalletCache
 
 log = logging.getLogger("qeth.plugin.tokens")
 
+# One Transfer event for the arrival-notification dedup:
+# (chain id, tx hash without 0x, token, from, to, raw value) — lowercased.
+_ArrivalKey = tuple[int, str, str, str, str, int]
+
 
 # --- Workers ----------------------------------------------------------------
 
@@ -430,11 +434,11 @@ class TokensPlugin(Plugin):
         # First-source-wins dedup for arrival notifications. The ws Transfer-log
         # watcher and our tx-confirmation receipt scan can BOTH surface the same
         # arrival (either can be the faster — a slow ws sub, or a slow confirm);
-        # whichever reaches on_transfer_seen first notifies, keyed by the
-        # Transfer event's (chain, tx, log index). Bounded FIFO so it can't grow
+        # whichever reaches on_transfer_seen first notifies, keyed by what the
+        # Transfer event says (see _arrival_key). Bounded FIFO so it can't grow
         # without limit.
-        self._notified_arrivals: set[tuple[int, str, int | None]] = set()
-        self._arrival_order: deque[tuple[int, str, int | None]] = deque()
+        self._notified_arrivals: set[_ArrivalKey] = set()
+        self._arrival_order: deque[_ArrivalKey] = deque()
         # Sources (constructed once, reused across refreshes).
         # Etherscan v2 is preferred when a key is configured (more
         # reliable + covers chains Blockscout doesn't, e.g. BSC).
@@ -1176,8 +1180,7 @@ class TokensPlugin(Plugin):
 
     def on_transfer_seen(
         self, chain, account: str, token: str, counterparty: str,
-        outgoing: bool, raw_value,
-        tx_hash: str | None = None, log_index: int | None = None,
+        outgoing: bool, raw_value, tx_hash: str | None = None,
     ) -> None:
         """An ERC-20 Transfer touching the on-screen account. Raise a
         sent/received desktop notification — but skip the scam/spam that
@@ -1191,8 +1194,8 @@ class TokensPlugin(Plugin):
 
         Fed from two sources for the same arrival — the ws Transfer-log watcher
         (LiveWatcher, relayed) and, for a tx of ours, the confirmation receipt
-        scan — so an arrival still notifies when the ws sub missed it. ``tx_hash``
-        + ``log_index`` key the dedup so only the FIRST source notifies.
+        scan — so an arrival still notifies when the ws sub missed it. The tx
+        and the event's content key the dedup so only the FIRST source notifies.
 
         (The balance still re-reads for every transfer via on_balance_dirty;
         this only gates the *notification*.)"""
@@ -1200,7 +1203,9 @@ class TokensPlugin(Plugin):
             return
         if not self._worth_notifying_token(chain.chain_id, token):
             return
-        key = self._arrival_key(chain.chain_id, tx_hash, log_index)
+        key = self._arrival_key(
+            chain.chain_id, tx_hash, token, account, counterparty, outgoing,
+            raw_value)
         if key is not None and key in self._notified_arrivals:
             return                    # a faster source already notified this one
         meta = self._token_metadata.get(chain.chain_id, token.lower())
@@ -1223,15 +1228,31 @@ class TokensPlugin(Plugin):
 
     @staticmethod
     def _arrival_key(
-        chain_id: int, tx_hash: str | None, log_index: int | None,
-    ) -> tuple[int, str, int | None] | None:
-        """Cross-source dedup key for one Transfer event, or None when the
-        source didn't carry a tx hash (then we can't dedup, so notify)."""
+        chain_id: int, tx_hash: str | None, token: str, account: str,
+        counterparty: str, outgoing: bool, raw_value,
+    ) -> _ArrivalKey | None:
+        """Cross-source dedup key for one Transfer event — its tx, token, from,
+        to and value — or None when the source didn't carry a tx hash (then we
+        can't dedup, so notify).
+
+        Not the log index: Erigon 3.5.2 answers eth_getTransactionReceipt for
+        a just-mined block with indices shifted by hundreds (log 0 as 718; a
+        few seconds later it's right, but it can keep serving the bad copy), and
+        the confirmation scan reads that receipt exactly when newHeads reports
+        the block — so it never matched the ws log and every transfer of ours
+        notified twice. The content is what both sources agree on, and from/to
+        (not account/direction) also merges a transfer between two of the
+        user's accounts — the sender's receipt and the recipient's ws log — and
+        a transfer to self, which arrives once per ws subscription (incoming
+        and outgoing). The cost: two identical Transfers in one tx (same token,
+        parties and amount) notify once."""
         if not tx_hash:
             return None
-        return (chain_id, str(tx_hash).lower().removeprefix("0x"), log_index)
+        frm, to = (account, counterparty) if outgoing else (counterparty, account)
+        return (chain_id, str(tx_hash).lower().removeprefix("0x"),
+                token.lower(), frm.lower(), to.lower(), int(raw_value))
 
-    def _record_arrival(self, key: tuple[int, str, int | None]) -> None:
+    def _record_arrival(self, key: _ArrivalKey) -> None:
         self._notified_arrivals.add(key)
         self._arrival_order.append(key)
         while len(self._arrival_order) > self._ARRIVAL_CAP:

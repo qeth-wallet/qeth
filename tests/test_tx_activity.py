@@ -168,17 +168,17 @@ def _transfer_full(token, frm, to, value, tx_hash, log_index):
     return log
 
 
-def test_transfers_touching_extracts_value_counterparty_and_position():
+def test_transfers_touching_extracts_value_counterparty_and_tx():
     from qeth.tx_activity import transfers_touching
     logs = [
         _transfer_full(USDC, OTHER, VIEWER, 2_500_000, "0xDEAD", "0x3"),  # in, hex idx
         _transfer_full(WBTC, VIEWER, OTHER, 10 ** 8, "0xDEAD", 4),        # out, int idx
     ]
     rows = transfers_touching(logs, VIEWER)
-    assert [(r.token, r.counterparty, r.outgoing, r.value, r.tx_hash, r.log_index)
+    assert [(r.token, r.counterparty, r.outgoing, r.value, r.tx_hash)
             for r in rows] == [
-        (USDC, OTHER, False, 2_500_000, "0xdead", 3),
-        (WBTC, OTHER, True, 10 ** 8, "0xdead", 4),
+        (USDC, OTHER, False, 2_500_000, "0xdead"),
+        (WBTC, OTHER, True, 10 ** 8, "0xdead"),
     ]
 
 

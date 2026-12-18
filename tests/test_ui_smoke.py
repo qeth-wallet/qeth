@@ -39,6 +39,10 @@ def test_mainwindow_builds(mainwindow):
     assert mainwindow.windowTitle() == "qeth — Ethereum wallet"
 
 
+def test_mainwindow_creates_chain_icon_cache_under_tmp_qeth(mainwindow, tmp_qeth):
+    assert (tmp_qeth / "icons" / "chains").is_dir()
+
+
 def test_join_workers_joins_running_and_skips_finished(mainwindow):
     """On quit, _join_workers waits for still-running workers (else Qt aborts on
     a live QThread → SIGABRT / macOS 'closed unexpectedly'), but doesn't wait on

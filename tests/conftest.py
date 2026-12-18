@@ -222,12 +222,9 @@ def tmp_qeth(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr(qeth.activity_cache, "ACTIVITIES_DIR",
                         tmp_path / "activities")
     monkeypatch.setattr(qeth.abi_cache, "CACHE_DIR", tmp_path / "abi")
-    # The icon cache was the one on-disk store NOT redirected, so tests read
-    # (and wrote) the developer's real ~/.qeth/icons. That masked a hermeticity
-    # hole: on a populated box every logo was a cache hit, while a clean
-    # machine — CI — missed and fetched from raw.githubusercontent, tripping
-    # the network guard in whichever test the background thread outlived.
-    monkeypatch.setattr(qeth.icons, "ICONS_DIR", tmp_path / "icons")
+    icons_dir = tmp_path / "icons"
+    monkeypatch.setattr(qeth.icons, "ICONS_DIR", icons_dir)
+    monkeypatch.setattr(qeth.icons, "CHAIN_ICONS_DIR", icons_dir / "chains")
     monkeypatch.setattr(qeth.plugins.ens.ens_app, "CACHE_DIR", tmp_path / "ens")
     monkeypatch.setattr(qeth.hot_wallet, "KEYSTORE_DIR",
                         tmp_path / "keystores")

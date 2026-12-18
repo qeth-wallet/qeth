@@ -9,7 +9,7 @@ from qeth.chains import Chain
 
 def _dialog(qtbot, monkeypatch, rpc_url=""):
     # Keep construction hermetic: never start the chainlist loader or the URL
-    # probe (these tests call the handlers directly). Stubbing
+    # probe (these tests emit their signals directly). Stubbing
     # qeth.chainlist.lookup instead was a race: the threads import it when
     # run() starts, and the loader is parented to the QApplication, so on a
     # busy runner run() could start after teardown undid the stub and fetch
@@ -85,6 +85,41 @@ def test_empty_url_hides_the_verdict(qtbot, monkeypatch):
     dlg.url_edit.setText("")
     dlg._kick_url_probe()
     assert dlg.url_status_lbl.isHidden()        # empty → collapsed, no stray gap
+
+
+def test_unreachable_says_why(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._show_url_verdict("https://x", False, None,
+                          "TLS: unable to get local issuer certificate")
+    assert dlg.url_status_lbl.text() == (
+        "✗ Not reachable — TLS: unable to get local issuer certificate")
+
+
+def test_missing_registry_entry_is_not_overwritten(qtbot, monkeypatch):
+    """With nothing to probe, the loader still signals probing_done; that must
+    not replace 'no entry' with a misleading 'none reachable'."""
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.loaded.emit(None)
+    dlg._loader.probing_done.emit()
+    assert dlg.status_lbl.text().startswith("No chainlist entry for chain 1")
+
+
+def test_download_failure_is_reported(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.failed.emit("timed out")
+    assert "Couldn't download the public endpoint list (timed out)" in (
+        dlg.status_lbl.text())
+
+
+def test_no_survivors_summarises_why(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.probed.emit("https://a", False, None, None, "timed out")
+    dlg._loader.probed.emit("https://b", False, None, None, "timed out")
+    dlg._loader.probed.emit("https://c", False, 30.0, None, "HTTP 403")
+    dlg._loader.probing_done.emit()
+    assert dlg.status_lbl.text() == (
+        "None of the 3 public endpoints answered (timed out ×2, HTTP 403 ×1). "
+        "Enter a URL manually above.")
 
 
 def _multi_chain_dialog(qtbot, monkeypatch):
@@ -233,41 +268,6 @@ def test_mainwindow_cancel_discards_all_chain_edits(mainwindow, monkeypatch):
     mainwindow.show_settings()
     assert [chain.rpc_url for chain in mainwindow.store.chains] == before
     assert mainwindow.store.etherscan_api_key == key_before
-
-
-def test_unreachable_says_why(qtbot, monkeypatch):
-    dlg = _dialog(qtbot, monkeypatch)
-    dlg._show_url_verdict("https://x", False, None,
-                          "TLS: unable to get local issuer certificate")
-    assert dlg.url_status_lbl.text() == (
-        "✗ Not reachable — TLS: unable to get local issuer certificate")
-
-
-def test_missing_registry_entry_is_not_overwritten(qtbot, monkeypatch):
-    """With nothing to probe, the loader still signals probing_done; that must
-    not replace 'no entry' with a misleading 'none reachable'."""
-    dlg = _dialog(qtbot, monkeypatch)
-    dlg._loader.loaded.emit(None)
-    dlg._loader.probing_done.emit()
-    assert dlg.status_lbl.text().startswith("No chainlist entry for chain 1")
-
-
-def test_download_failure_is_reported(qtbot, monkeypatch):
-    dlg = _dialog(qtbot, monkeypatch)
-    dlg._loader.failed.emit("timed out")
-    assert "Couldn't download the public endpoint list (timed out)" in (
-        dlg.status_lbl.text())
-
-
-def test_no_survivors_summarises_why(qtbot, monkeypatch):
-    dlg = _dialog(qtbot, monkeypatch)
-    dlg._loader.probed.emit("https://a", False, None, None, "timed out")
-    dlg._loader.probed.emit("https://b", False, None, None, "timed out")
-    dlg._loader.probed.emit("https://c", False, 30.0, None, "HTTP 403")
-    dlg._loader.probing_done.emit()
-    assert dlg.status_lbl.text() == (
-        "None of the 3 public endpoints answered (timed out ×2, HTTP 403 ×1). "
-        "Enter a URL manually above.")
 
 
 def test_switching_chains_clears_previous_probe_failures(qtbot, monkeypatch):

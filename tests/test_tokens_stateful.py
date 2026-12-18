@@ -17,9 +17,8 @@ or lagging blocks, and after every step checks structural invariants:
 
 No network: the plugin's workers are never started (their results are injected
 directly as the "events" the machine interleaves), and the socket guard in
-conftest would refuse any stray connect anyway. The Store's on-disk config is
-redirected to a per-example tmp dir here because this machine runs outside the
-``tmp_qeth`` fixture — never point it at the real ~/.qeth/config.json.
+conftest would refuse any stray connect anyway. ``tmp_qeth`` isolates the
+plugin caches. Each example has its own Store config and wallet cache.
 """
 
 import shutil
@@ -28,6 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
@@ -40,6 +40,8 @@ from qeth.plugins.tokens import TokenListPanel, TokensPlugin
 from qeth.pricing import Price
 from qeth.store import Store
 from qeth.plugins.tokens.wallet_cache import CachedToken, CachedWallet, WalletCache
+
+pytestmark = pytest.mark.usefixtures("tmp_qeth")
 
 CID = 1
 ETH = SimpleNamespace(chain_id=CID, name="Ethereum", symbol="ETH", native_decimals=18)
@@ -70,9 +72,7 @@ class TokensTreeMachine(RuleBasedStateMachine):
         super().__init__()
         self.app = QApplication.instance() or QApplication([])
         self.tmp = tempfile.mkdtemp(prefix="qeth-tok-sm-")
-        # Redirect the Store's on-disk config to the tmp dir BEFORE constructing
-        # it — this machine runs outside tmp_qeth, so the module globals still
-        # point at the real ~/.qeth. Restored in teardown.
+        # Keep each example's config separate from the other examples.
         self._saved_cfg = (store_mod.CONFIG_DIR, store_mod.CONFIG_FILE)
         store_mod.CONFIG_DIR = Path(self.tmp)
         store_mod.CONFIG_FILE = Path(self.tmp) / "config.json"

@@ -7,10 +7,13 @@ an empty cache so the watcher starts but dials nothing (no chains to watch).
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 
 from qeth.plugins.transactions.live_watcher import PendingTx
 from qeth.plugins.transactions import (TransactionsPlugin,
                                         _build_pending_snapshot)
+
+pytestmark = pytest.mark.usefixtures("tmp_qeth")
 
 
 def _tx(h, pending, nonce=0):

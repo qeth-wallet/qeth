@@ -3,16 +3,19 @@ red/green line that probes a typed/pasted RPC before the user commits it."""
 
 from types import SimpleNamespace
 
-import qeth.chainlist as cl
-from qeth.chain_rpc_dialog import ChainRpcDialog
+from qeth.chain_rpc_dialog import ChainRpcDialog, _ChainlistLoader, _UrlProbeWorker
 from qeth.chains import Chain
 
 
 def _dialog(qtbot, monkeypatch, rpc_url=""):
-    # Keep construction hermetic: the chainlist loader and the URL probe both
-    # go through qeth.chainlist, so stub it. Empty rpc_url → no probe on open.
-    monkeypatch.setattr(cl, "lookup", lambda cid: None)
-    monkeypatch.setattr(cl, "probe_rpc", lambda *a, **k: (True, 10.0, None))
+    # Keep construction hermetic: never start the chainlist loader or the URL
+    # probe (these tests emit their signals directly). Stubbing
+    # qeth.chainlist.lookup instead was a race: the threads import it when
+    # run() starts, and the loader is parented to the QApplication, so on a
+    # busy runner run() could start after teardown undid the stub and fetch
+    # chainid.network for real during a later test.
+    monkeypatch.setattr(_ChainlistLoader, "start", lambda self: None)
+    monkeypatch.setattr(_UrlProbeWorker, "start", lambda self: None)
     chain = SimpleNamespace(name="Ethereum", chain_id=1, rpc_url=rpc_url)
     dlg = ChainRpcDialog(chain)
     qtbot.addWidget(dlg)
@@ -84,6 +87,41 @@ def test_empty_url_hides_the_verdict(qtbot, monkeypatch):
     assert dlg.url_status_lbl.isHidden()        # empty → collapsed, no stray gap
 
 
+def test_unreachable_says_why(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._show_url_verdict("https://x", False, None,
+                          "TLS: unable to get local issuer certificate")
+    assert dlg.url_status_lbl.text() == (
+        "✗ Not reachable — TLS: unable to get local issuer certificate")
+
+
+def test_missing_registry_entry_is_not_overwritten(qtbot, monkeypatch):
+    """With nothing to probe, the loader still signals probing_done; that must
+    not replace 'no entry' with a misleading 'none reachable'."""
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.loaded.emit(None)
+    dlg._loader.probing_done.emit()
+    assert dlg.status_lbl.text().startswith("No chainlist entry for chain 1")
+
+
+def test_download_failure_is_reported(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.failed.emit("timed out")
+    assert "Couldn't download the public endpoint list (timed out)" in (
+        dlg.status_lbl.text())
+
+
+def test_no_survivors_summarises_why(qtbot, monkeypatch):
+    dlg = _dialog(qtbot, monkeypatch)
+    dlg._loader.probed.emit("https://a", False, None, None, "timed out")
+    dlg._loader.probed.emit("https://b", False, None, None, "timed out")
+    dlg._loader.probed.emit("https://c", False, 30.0, None, "HTTP 403")
+    dlg._loader.probing_done.emit()
+    assert dlg.status_lbl.text() == (
+        "None of the 3 public endpoints answered (timed out ×2, HTTP 403 ×1). "
+        "Enter a URL manually above.")
+
+
 def _multi_chain_dialog(qtbot, monkeypatch):
     from qeth.chain_rpc_dialog import _ChainlistLoader, _UrlProbeWorker
 
@@ -122,7 +160,7 @@ def test_switching_resets_picker_and_ignores_previous_chain_results(qtbot, monke
     entry = SimpleNamespace(name="Base", chain_id=8453,
                             rpcs=[SimpleNamespace(url="https://base-public.example")])
     previous.loaded.emit(entry)
-    previous.probed.emit("https://base-public.example", True, 5.0, True)
+    previous.probed.emit("https://base-public.example", True, 5.0, True, None)
     previous.probing_done.emit()
     assert dlg.picker.item(0).text().endswith("https://base-public.example")
     # Queue results before switching, as a background worker can do. Even
@@ -136,7 +174,7 @@ def test_switching_resets_picker_and_ignores_previous_chain_results(qtbot, monke
     previous.probing_done.connect(dlg._on_probing_done, Qt.ConnectionType.QueuedConnection)
     previous.failed.connect(dlg._on_chainlist_failed, Qt.ConnectionType.QueuedConnection)
     previous.loaded.emit(entry)
-    previous.probed.emit("https://base-public.example", True, 1.0, True)
+    previous.probed.emit("https://base-public.example", True, 1.0, True, None)
     previous.probing_done.emit()
     previous.failed.emit("old-chain failure")
     dlg.chain_combo.setCurrentIndex(0)
@@ -146,14 +184,14 @@ def test_switching_resets_picker_and_ignores_previous_chain_results(qtbot, monke
     assert dlg.status_lbl.text() == "Loading from chainlist.org…"
     # Old workers must not populate, sort or overwrite the new chain's picker.
     previous.loaded.emit(entry)
-    previous.probed.emit("https://base-public.example", True, 1.0, True)
+    previous.probed.emit("https://base-public.example", True, 1.0, True, None)
     previous.probing_done.emit()
     previous.failed.emit("old-chain failure")
     assert dlg.picker.count() == 0
     assert dlg.status_lbl.text() == "Loading from chainlist.org…"
     dlg._loader.loaded.emit(SimpleNamespace(name="Ethereum", chain_id=1,
                                            rpcs=[SimpleNamespace(url="https://eth-public.example")]))
-    dlg._loader.probed.emit("https://eth-public.example", True, 8.0, False)
+    dlg._loader.probed.emit("https://eth-public.example", True, 8.0, False, None)
     dlg._loader.probing_done.emit()
     assert dlg.picker.item(0).text().endswith("https://eth-public.example")
     dlg.reject()

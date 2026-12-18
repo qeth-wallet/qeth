@@ -32,10 +32,8 @@ from .qr_widget import QRWidget, qr_to_pixmap
 # Initial preferred side; the panes expand with the window.
 PANE = 320
 
-# Share of the QR pane's side the code itself (with its 4-module quiet zone) may
-# cover. The rest of the pane is white too, keeping the frame, the captions and
-# the live camera image next to it further from the code.
-QR_FILL = 0.75
+# Fit signing and diagnostic QRs to the full pane, including the quiet zone.
+QR_FILL = 1.0
 
 # Where the exchange window's size is remembered (MainWindow wires it to the
 # Store): ``load() -> (w, h) | None`` and ``save((w, h))``. How big a QR

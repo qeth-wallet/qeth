@@ -279,6 +279,23 @@ def test_repeated_fragment_cycles_all_masks_without_changing_its_ur(qtbot):
     assert pictures[8] == pictures[0]
 
 
+@pytest.mark.parametrize("payload_size", [120, 2_000, 44_345])
+def test_signing_qr_fills_the_pane_at_whole_pixel_scale(qtbot, payload_size):
+    from qeth.qr.multipart import frame_source
+
+    dlg = _dialog(
+        qtbot, _FakeScanner(), frame_source("eth-sign-request", bytes(payload_size))
+    )
+    dlg._animation.timer.stop()
+    qr = dlg._qr_label
+    qr.resize(360, 410)
+    pane = qr.size() * qr.devicePixelRatioF()
+    available = min(pane.width(), pane.height())
+    source_side = dlg._animation.shown.image.width()
+    rendered = qr.pixmap()
+    assert rendered.width() == rendered.height() == available // source_side * source_side
+
+
 def test_large_transfer_keeps_the_same_qr_grid_across_sequence_digits(qtbot):
     import random
     from qeth.qr.multipart import frame_source

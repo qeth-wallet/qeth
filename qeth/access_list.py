@@ -115,7 +115,7 @@ def parse_access_list(entries: object) -> AccessList:
 
 
 # Leave room for worker cleanup under the window's five-second join budget.
-_PROBE_BUDGET_SECONDS = 3.5
+ACCESS_LIST_BUDGET_SECONDS = 3.5
 
 
 async def _compare_access_list(
@@ -171,7 +171,7 @@ def estimate_access_list(
     try:
         return loop.run_until_complete(asyncio.wait_for(
             _compare_access_list(chain, call, previous),
-            timeout=_PROBE_BUDGET_SECONDS,
+            timeout=ACCESS_LIST_BUDGET_SECONDS,
         ))
     except Exception as exc:
         log.debug("Optional access-list check failed (%s)", type(exc).__name__)

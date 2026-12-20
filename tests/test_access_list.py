@@ -235,6 +235,6 @@ def test_deadline_covers_access_list_and_both_simulations(monkeypatch):
             closed.append(True)
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    monkeypatch.setattr(access_list, "_PROBE_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(access_list, "ACCESS_LIST_BUDGET_SECONDS", 0.05)
     assert access_list.estimate_access_list(ETH, CALL) is None
     assert started == closed == [True]

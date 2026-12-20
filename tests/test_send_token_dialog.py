@@ -20,6 +20,7 @@ from __future__ import annotations
 from decimal import Decimal
 from unittest.mock import MagicMock
 
+import pytest
 
 from qeth.chains import DEFAULT_CHAINS
 
@@ -789,7 +790,10 @@ class TestLogsProperty:
         assert dlg._logs == fake
 
 
-def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
+@pytest.mark.parametrize("outcome", [
+    "saving", "no_saving", "timeout", "preview_last", "preview_timeout",
+])
+def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
     from threading import Event
     from time import monotonic
 
@@ -811,17 +815,25 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     access_started = Event()
     release_access = Event()
     simulated = Event()
+    release_preview = Event()
+    if outcome not in ("preview_last", "preview_timeout"):
+        release_preview.set()
 
     def check(*args):
         access_started.set()
         assert release_access.wait(5)
-        return AccessListEstimate(access_list, (), "0x1", 123, monotonic())
+        if outcome != "no_saving":
+            return AccessListEstimate(access_list, (), "0x1", 123, monotonic())
+        return None
 
     def preview(*args, **kwargs):
         simulated.set()
+        assert release_preview.wait(5)
         return []
 
     monkeypatch.setattr(tx, "estimate_access_list", check)
+    if outcome in ("timeout", "preview_timeout"):
+        monkeypatch.setattr(tx, "ACCESS_LIST_BUDGET_SECONDS", 0.5)
     monkeypatch.setattr(simulate, "simulation_available", lambda _: True)
     monkeypatch.setattr(simulate, "simulate_logs", preview)
     workers = []
@@ -837,10 +849,33 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     try:
         dlg._maybe_simulate()
         qtbot.waitUntil(lambda: access_started.is_set() and simulated.is_set())
-        assert dlg.confirm_btn.isEnabled()
+        assert not dlg.confirm_btn.isEnabled()
+        assert not dlg._access_list_status.isHidden()
+        with qtbot.assertNotEmitted(dlg.sign_requested):
+            dlg.confirm_btn.click()
         assert chosen().access_list == ()
-        release_access.set()
-        qtbot.waitUntil(lambda: chosen().access_list == access_list)
+        if outcome != "timeout":
+            release_access.set()
+        if outcome in ("preview_last", "preview_timeout"):
+            qtbot.waitUntil(lambda: dlg._access_list_worker is None)
+            assert not dlg.confirm_btn.isEnabled()
+            assert chosen().access_list == ()
+            if outcome == "preview_last":
+                release_preview.set()
+        qtbot.waitUntil(dlg.confirm_btn.isEnabled)
+        assert dlg._access_list_status.isHidden()
+        with qtbot.waitSignal(dlg.sign_requested):
+            dlg.confirm_btn.click()
+        if outcome not in ("saving", "preview_last"):
+            assert chosen().access_list == ()
+            # A result that arrives after the deadline cannot affect signing.
+            release_access.set()
+            release_preview.set()
+            assert all(worker.wait(5_000) for worker in workers)
+            qtbot.wait(1)
+            assert chosen().access_list == ()
+            return
+        assert chosen().access_list == access_list
         assert chosen().gas == 60_000
         estimate = dlg._access_list_estimate
         dlg._access_list_estimate = estimate._replace(checked_at=monotonic() - 3)
@@ -853,6 +888,7 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
         dlg.spin_gas.setValue(60_000)
         # Edits take effect immediately, even before the preview debounce.
         dlg.amount_edit.setText("3")
+        assert not dlg.confirm_btn.isEnabled()
         assert chosen().access_list == ()
         dlg.amount_edit.setText("2")
         assert chosen().access_list == access_list
@@ -861,6 +897,8 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     finally:
         dlg._sim_debounce.stop()
         dlg._access_list_timer.stop()
+        dlg._access_list_deadline.stop()
         release_access.set()
+        release_preview.set()
         for worker in workers:
             assert worker.wait(5_000)

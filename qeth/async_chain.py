@@ -22,8 +22,12 @@ Like ``chain.py``, the heavy web3/aiohttp imports are deferred to first use
 so mypy resolves them.
 """
 
+import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+import random
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import aiohttp
@@ -31,9 +35,10 @@ if TYPE_CHECKING:
     from web3.middleware import ExtraDataToPOAMiddleware
     from web3.providers.persistent import WebSocketProvider
     from web3.providers.rpc import AsyncHTTPProvider
+    from web3.types import RPCEndpoint
 
 from . import USER_AGENT
-from .chain import _rpc_urls  # primary + ordered fallbacks (shared resolution)
+from .chain import ChainError, _rpc_urls, is_provider_limit_error
 from .chains import Chain
 
 log = logging.getLogger("qeth.async_chain")
@@ -102,6 +107,48 @@ def _http_provider(urls: list[str], *, timeout: float) -> "AsyncHTTPProvider":
 
     setattr(provider, "make_request", make_request)
     return provider
+
+
+@asynccontextmanager
+async def retrying_read_rpc(
+    url: str,
+) -> AsyncIterator[Callable[[str, list], Awaitable[Any]]]:
+    """Use one endpoint with short attempts and full-jitter backoff.
+
+    The caller sets a deadline for the full read sequence.
+    """
+    _ensure_async_imports()
+    provider = AsyncHTTPProvider(
+        url,
+        request_kwargs={
+            "headers": {"User-Agent": USER_AGENT},
+            "timeout": aiohttp.ClientTimeout(total=0.9),
+        },
+        exception_retry_configuration=None,  # This provider owns the retries.
+    )
+
+    async def read(method: str, params: list) -> Any:
+        for attempt in range(3):
+            try:
+                response = await provider.make_request(cast("RPCEndpoint", method), params)
+            except aiohttp.ClientResponseError as e:
+                if e.status not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                    raise
+            except (aiohttp.ClientConnectionError, TimeoutError):
+                if attempt == 2:
+                    raise
+            else:
+                error = response.get("error")
+                if error is None:
+                    return response["result"]
+                if not is_provider_limit_error(error) or attempt == 2:
+                    raise ChainError(error["code"], error["message"])
+            await asyncio.sleep(random.uniform(0, 0.1 * 2**attempt))
+
+    try:
+        yield read
+    finally:
+        await provider.disconnect()
 
 
 def _ws_provider(url: str) -> "WebSocketProvider":

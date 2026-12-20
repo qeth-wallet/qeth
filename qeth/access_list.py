@@ -1,13 +1,13 @@
 """Best-effort fee comparison for an automatically generated access list."""
 
+import asyncio
 from collections.abc import Mapping
-from dataclasses import replace
 import logging
 from typing import NamedTuple
 
 from eth_utils import is_hex, is_hex_address, to_checksum_address
 
-from .chain import EthClient
+from .async_chain import retrying_read_rpc
 from .chains import Chain
 
 AccessList = tuple[tuple[str, tuple[str, ...]], ...]
@@ -54,24 +54,41 @@ def _parse_access_list(result: object) -> AccessList:
     return tuple(parsed)
 
 
+# Leave room for worker cleanup under the window's five-second join budget.
+_PROBE_BUDGET_SECONDS = 3.5
+
+
+async def _compare_access_list(
+    chain: Chain, from_addr: str, to_addr: str, data: str, value: int,
+) -> AccessListEstimate | None:
+    async with retrying_read_rpc(chain.rpc_url) as read:
+        block = await read("eth_blockNumber", [])
+        tx = {"from": from_addr, "to": to_addr, "data": data, "value": hex(value)}
+        access_list = _parse_access_list(await read("eth_createAccessList", [tx, block]))
+        if not access_list:
+            return None
+        plain_gas = int(await read("eth_estimateGas", [tx, block]), 16)
+        listed_gas = int(await read(
+            "eth_estimateGas", [{**tx, "accessList": rpc_access_list(access_list)}, block]), 16)
+        if 0 < listed_gas < plain_gas:
+            return AccessListEstimate(access_list, listed_gas)
+    return None
+
+
 def estimate_access_list(
     chain: Chain, from_addr: str, to_addr: str, data: str, value: int,
 ) -> AccessListEstimate | None:
-    """Compare like-for-like estimates. Any failure leaves the original tx."""
+    """Run the optional probe with one deadline for requests and retries."""
+    # Close the private worker loop without waiting on a stalled system DNS
+    # lookup in its executor. wait_for cancels the coroutine and closes HTTP.
+    loop = asyncio.new_event_loop()
     try:
-        # Keep all calls on the same RPC and at the same block. The optional
-        # probe skips provider failover and uses a shorter timeout.
-        client = EthClient(replace(chain, fallback_rpcs=()), timeout=2.0)
-        block = hex(client.get_block_number())
-        tx = {"from": from_addr, "to": to_addr, "data": data, "value": hex(value)}
-        access_list = _parse_access_list(client.rpc("eth_createAccessList", [tx, block]))
-        if not access_list:
-            return None
-        plain_gas = client.estimate_gas(tx, block=block)
-        listed_gas = client.estimate_gas(
-            {**tx, "accessList": rpc_access_list(access_list)}, block=block)
-        if 0 < listed_gas < plain_gas:
-            return AccessListEstimate(access_list, listed_gas)
+        return loop.run_until_complete(asyncio.wait_for(
+            _compare_access_list(chain, from_addr, to_addr, data, value),
+            timeout=_PROBE_BUDGET_SECONDS,
+        ))
     except Exception as exc:
         log.debug("Optional access-list check failed (%s)", type(exc).__name__)
-    return None
+        return None
+    finally:
+        loop.close()

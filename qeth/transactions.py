@@ -87,6 +87,8 @@ class Transaction:
     # Tron transaction: qeth only signed it, and the dapp broadcasts it (or
     # abandons it) — qeth watches it confirm or expire, never sends it itself.
     rebroadcast: bool = True
+    # Whether the signed envelope contains entries. None for unknown history.
+    access_list_used: bool | None = None
 
     @property
     def order_key(self) -> int:

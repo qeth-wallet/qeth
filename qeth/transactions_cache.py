@@ -16,6 +16,7 @@ import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from .fsatomic import atomic_write_text
@@ -86,7 +87,13 @@ def merge_txs(
     txs that happen to share a nonce value) follow Blockscout's
     canonical order from the new fetch."""
     new_hashes = {t.hash for t in new}
-    merged: list[Transaction] = list(new)
+    known_lists = {t.hash: t.access_list_used for t in old if t.access_list_used is not None}
+    # The signed envelope is immutable for this hash, even if a receipt changes.
+    merged = [
+        replace(t, access_list_used=known_lists[t.hash])
+        if t.access_list_used is None and t.hash in known_lists else t
+        for t in new
+    ]
     for t in old:
         if t.hash not in new_hashes:
             merged.append(t)

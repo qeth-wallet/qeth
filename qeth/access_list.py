@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Iterable, Mapping
+from enum import Enum
 import logging
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
@@ -43,15 +44,18 @@ class AccessListCall(NamedTuple):
     fee_cap: int
     tip: int
     requested_access_list: AccessList = ()
+    trezor: bool = False
 
     @classmethod
-    def from_request(cls, req: "SigningRequest") -> "AccessListCall | None":
+    def from_request(
+        cls, req: "SigningRequest", *, trezor: bool = False,
+    ) -> "AccessListCall | None":
         if (not req.to_addr or not req.gas or req.nonce is None
                 or not req.max_fee_per_gas or req.max_priority_fee_per_gas is None):
             return None
         return cls(req.from_addr, req.to_addr, req.data or "0x", req.value_wei,
                    req.gas, req.nonce, req.max_fee_per_gas, req.max_priority_fee_per_gas,
-                   req.requested_access_list)
+                   req.requested_access_list, trezor)
 
     def transaction(self) -> dict:
         return {"from": self.sender, "to": self.recipient, "data": self.data,
@@ -78,6 +82,43 @@ class AccessListEstimate(NamedTuple):
     block_hash: str
     block_number: int
     checked_at: float
+    gas_used: int
+    gas_saved: int
+    trimmed: bool = False
+
+
+class AccessListSkip(Enum):
+    NO_SAVINGS = "no gas savings found"
+    DIFFERENT_EXECUTION = "simulation results differ"
+    UNAVAILABLE = "gas savings could not be verified"
+    TIMEOUT = "gas savings check timed out"
+    TREZOR = "no gas-saving list fit Trezor limits"
+
+
+AccessListResult = AccessListEstimate | AccessListSkip
+
+
+# Conservative limits used for older Trezor One firmware.
+_TREZOR_LIMIT = 8
+
+
+def fits_trezor_access_list(entries: AccessList) -> bool:
+    return len(entries) <= _TREZOR_LIMIT and all(
+        len(keys) <= _TREZOR_LIMIT for _, keys in entries)
+
+
+def _trim_for_trezor(entries: AccessList, call: AccessListCall) -> AccessList:
+    # The sender and recipient are already warm. Eight keys cannot offset the
+    # address charge there. For the remaining addresses, prefer more keys.
+    warm = {call.sender.lower(), call.recipient.lower()}
+    keys_by_address: dict[str, dict[str, str]] = {}
+    for addr, keys in entries:
+        if addr.lower() not in warm:
+            keys_by_address.setdefault(addr, {}).update((key.lower(), key) for key in keys)
+    trimmed = [(addr, tuple(keys.values())[:_TREZOR_LIMIT])
+               for addr, keys in keys_by_address.items()]
+    trimmed.sort(key=lambda entry: len(entry[1]), reverse=True)
+    return tuple(trimmed[:_TREZOR_LIMIT])
 
 
 class _Simulation(NamedTuple):
@@ -120,7 +161,7 @@ ACCESS_LIST_BUDGET_SECONDS = 3.5
 
 async def _compare_access_list(
     chain: Chain, call: AccessListCall, previous: AccessListEstimate | None,
-) -> AccessListEstimate | None:
+) -> AccessListResult:
     async with retrying_read_rpc(chain.rpc_url) as read:
         head = await read("eth_getBlockByNumber", ["latest", False])
         block, block_hash = head["number"], head["hash"]
@@ -131,10 +172,16 @@ async def _compare_access_list(
         if not access_list:
             result = await read("eth_createAccessList", [tx, block])
             if not isinstance(result, Mapping) or result.get("error"):
-                return None
+                return AccessListSkip.UNAVAILABLE
             access_list = parse_access_list(result.get("accessList"))
             if not access_list:
-                return None
+                return AccessListSkip.NO_SAVINGS
+
+        trimmed = call.trezor and not fits_trezor_access_list(access_list)
+        if trimmed:
+            access_list = _trim_for_trezor(access_list, call)
+            if not access_list:
+                return AccessListSkip.TREZOR
 
         async def simulate(transaction: dict) -> _Simulation | None:
             blocks = await read("eth_simulateV1", [{
@@ -151,19 +198,23 @@ async def _compare_access_list(
             simulate(tx), simulate({**tx, "accessList": rpc_access_list(access_list)}),
             return_exceptions=True,
         )
-        if (not isinstance(plain, _Simulation) or not isinstance(listed, _Simulation)
-                or not 0 < listed.gas < plain.gas
-                or (listed.output, listed.logs) != (plain.output, plain.logs)):
-            return None
+        if not isinstance(plain, _Simulation) or not isinstance(listed, _Simulation):
+            return AccessListSkip.UNAVAILABLE
+        if (listed.output, listed.logs) != (plain.output, plain.logs):
+            return AccessListSkip.DIFFERENT_EXECUTION
+        if not 0 < listed.gas < plain.gas:
+            return AccessListSkip.TREZOR if trimmed else AccessListSkip.NO_SAVINGS
         current = await read("eth_getBlockByNumber", ["latest", False])
         if current["hash"] == block_hash:
-            return AccessListEstimate(access_list, listed.logs, block_hash, int(block, 16), monotonic())
-    return None
+            return AccessListEstimate(
+                access_list, listed.logs, block_hash, int(block, 16), monotonic(),
+                listed.gas, plain.gas - listed.gas, trimmed)
+    return AccessListSkip.UNAVAILABLE
 
 
 def estimate_access_list(
     chain: Chain, call: AccessListCall, previous: AccessListEstimate | None = None,
-) -> AccessListEstimate | None:
+) -> AccessListResult:
     """Run the optional probe with one deadline for requests and retries."""
     # Close the private worker loop without waiting on a stalled system DNS
     # lookup in its executor. wait_for cancels the coroutine and closes HTTP.
@@ -173,8 +224,10 @@ def estimate_access_list(
             _compare_access_list(chain, call, previous),
             timeout=ACCESS_LIST_BUDGET_SECONDS,
         ))
+    except TimeoutError:
+        return AccessListSkip.TIMEOUT
     except Exception as exc:
         log.debug("Optional access-list check failed (%s)", type(exc).__name__)
-        return None
+        return AccessListSkip.UNAVAILABLE
     finally:
         loop.close()

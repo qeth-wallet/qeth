@@ -21,7 +21,7 @@ from qeth.chains import DEFAULT_CHAINS
 from qeth.hot_wallet import HotWalletSigner
 from qeth.signing import (
     SignerError, SigningRequest, parse_send_transaction_params, signed_eip1559_tx,
-    unsigned_eip1559_tx,
+    signed_tx_uses_access_list, unsigned_eip1559_tx,
 )
 
 ETH = DEFAULT_CHAINS[0]
@@ -94,8 +94,10 @@ def test_compares_charged_gas_and_execution_on_the_same_head(
     assert calls == [CALL.transaction(), {
         **CALL.transaction(), "accessList": access_list.rpc_access_list(LIST),
     }]
-    assert (result is not None) == expected
-    if result is not None:
+    assert isinstance(result, access_list.AccessListEstimate) == expected
+    if isinstance(result, access_list.AccessListEstimate):
+        assert result.gas_used == 39_900
+        assert result.gas_saved == 100
         assert result.access_list == LIST
         assert result.block_hash == BLOCK_HASH
 
@@ -116,21 +118,24 @@ def test_refresh_reuses_comparison_only_for_the_same_head_hash(monkeypatch):
         yield read
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    original = access_list.AccessListEstimate(LIST, (), BLOCK_HASH, 123, 0)
+    original = access_list.AccessListEstimate(LIST, (), BLOCK_HASH, 123, 0, 39_900, 100)
     refreshed = access_list.estimate_access_list(ETH, CALL, original)
-    assert refreshed is not None and refreshed.checked_at > original.checked_at
+    assert isinstance(refreshed, access_list.AccessListEstimate)
+    assert refreshed.checked_at > original.checked_at
     assert refreshed.access_list == LIST
     assert not simulated
-    assert access_list.estimate_access_list(ETH, CALL, refreshed) is None
+    assert access_list.estimate_access_list(ETH, CALL, refreshed) is access_list.AccessListSkip.NO_SAVINGS
     assert simulated == [True]
 
 
-@pytest.mark.parametrize("result", [
-    {"error": "execution reverted", "accessList": access_list.rpc_access_list(LIST)},
-    {"accessList": [{"address": TARGET, "storageKeys": ["0x01"]}]},
-    {"accessList": []},
+@pytest.mark.parametrize("result, reason", [
+    ({"error": "execution reverted", "accessList": access_list.rpc_access_list(LIST)},
+     access_list.AccessListSkip.UNAVAILABLE),
+    ({"accessList": [{"address": TARGET, "storageKeys": ["0x01"]}]},
+     access_list.AccessListSkip.UNAVAILABLE),
+    ({"accessList": []}, access_list.AccessListSkip.NO_SAVINGS),
 ])
-def test_skips_unusable_lists(monkeypatch, result):
+def test_skips_unusable_lists(monkeypatch, result, reason):
     async def read(method, params):
         if method == "eth_getBlockByNumber":
             return HEAD
@@ -142,7 +147,7 @@ def test_skips_unusable_lists(monkeypatch, result):
         yield read
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    assert access_list.estimate_access_list(ETH, CALL) is None
+    assert access_list.estimate_access_list(ETH, CALL) is reason
 
 
 def test_access_list_is_signed_and_serialized_by_both_paths(monkeypatch):
@@ -161,6 +166,10 @@ def test_access_list_is_signed_and_serialized_by_both_paths(monkeypatch):
     # unsigned and signed helpers. Their complete payloads must match.
     assert HotWalletSigner(None, None).sign(req, ETH) == signed
     assert Account.recover_transaction(signed) == account.address
+    assert signed_tx_uses_access_list(signed.hex()) is True
+    no_list = replace(req, access_list=())
+    assert signed_tx_uses_access_list(HotWalletSigner(None, None).sign(no_list, ETH).hex()) is False
+    assert signed_tx_uses_access_list("0xdead") is None
     decoded = TypedTransaction.from_bytes(HexBytes(signed)).as_dict()
     assert list(decoded["accessList"][0]["storageKeys"]) == [0]
     assert decoded["accessList"][0]["address"] == bytes.fromhex(TARGET[2:])
@@ -236,5 +245,47 @@ def test_deadline_covers_access_list_and_both_simulations(monkeypatch):
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
     monkeypatch.setattr(access_list, "ACCESS_LIST_BUDGET_SECONDS", 0.05)
-    assert access_list.estimate_access_list(ETH, CALL) is None
+    assert access_list.estimate_access_list(ETH, CALL) is access_list.AccessListSkip.TIMEOUT
     assert started == closed == [True]
+
+
+@pytest.mark.parametrize("dapp_supplies_list", [False, True])
+@pytest.mark.parametrize("gas, output, expected", [
+    (39_900, "0x", None),
+    (40_000, "0x", access_list.AccessListSkip.TREZOR),
+    (39_900, "0x01", access_list.AccessListSkip.DIFFERENT_EXECUTION),
+])
+def test_simulates_exact_trimmed_trezor_candidate(monkeypatch, dapp_supplies_list, gas, output, expected):
+    addresses = tuple(f"0x{i:040x}" for i in range(0x100, 0x109))
+    storage = tuple(f"0x{i:064x}" for i in range(9))
+    large = ((TARGET, storage), (addresses[-1], storage)) + tuple((addr, ()) for addr in addresses[:-1])
+    trimmed = ((addresses[-1], storage[:8]),) + tuple((addr, ()) for addr in addresses[:7])
+    call = CALL._replace(trezor=True, requested_access_list=large if dapp_supplies_list else ())
+    sent = []
+
+    async def read(method, params):
+        if method == "eth_getBlockByNumber":
+            return HEAD
+        if method == "eth_createAccessList":
+            assert not dapp_supplies_list
+            return {"accessList": access_list.rpc_access_list(large)}
+        tx, = params[0]["blockStateCalls"][0]["calls"]
+        if "accessList" not in tx:
+            return simulation()
+        sent.append(tx["accessList"])
+        return simulation(gas=gas, output=output)
+
+    @asynccontextmanager
+    async def open_rpc(url):
+        yield read
+
+    monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
+    result = access_list.estimate_access_list(ETH, call)
+    assert sent == [access_list.rpc_access_list(trimmed)]
+    if expected is None:
+        assert isinstance(result, access_list.AccessListEstimate)
+        assert result.access_list == trimmed
+        assert result.trimmed
+        assert result.gas_saved == 100
+    else:
+        assert result is expected

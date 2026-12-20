@@ -151,6 +151,22 @@ class OriginalFees:
     nonce: int | None = None
 
 
+def signed_tx_uses_access_list(raw_signed: str | None) -> bool | None:
+    """Read the access list from the signed envelope. None means unknown."""
+    if not raw_signed:
+        return None
+    from hexbytes import HexBytes
+    try:
+        raw = HexBytes(raw_signed)
+        if raw and raw[0] < 0x80:
+            from eth_account.typed_transactions import TypedTransaction
+            return bool(TypedTransaction.from_bytes(raw).as_dict().get("accessList"))
+        decode_tx_fees(raw_signed)  # Check that this is a valid legacy envelope.
+        return False
+    except Exception:
+        return None
+
+
 def decode_tx_fees(raw_signed: str) -> OriginalFees:
     """Recover the fee/gas/nonce fields from a signed raw tx hex, so a
     replacement can be priced strictly above them. Handles typed

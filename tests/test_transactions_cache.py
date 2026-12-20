@@ -52,12 +52,14 @@ def test_pending_dropped_and_raw_signed_round_trip(tmp_qeth):
     # restarts (a pending tx can re-broadcast; a dropped one stays dead).
     cache = TransactionCache()
     cache.save(1, ADDR, [
-        _tx("ab", pending=True, raw_signed="0xdeadbeef"),
-        _tx("cd", dropped=True, success=True, pending=False),
+        _tx("ab", pending=True, raw_signed="0xdeadbeef", access_list_used=True),
+        _tx("cd", dropped=True, success=True, pending=False, access_list_used=False),
     ])
     loaded = cache.load(1, ADDR)
     assert any(t.pending and t.raw_signed == "0xdeadbeef" for t in loaded)
     assert any(t.dropped and not t.pending for t in loaded)
+    assert [tx.access_list_used for tx in loaded] == [True, False]
+    assert [tx.access_list_used for tx in merge_txs([_tx("ab"), _tx("cd")], loaded)] == [True, False]
 
 
 def test_load_returns_none_when_no_file(tmp_qeth):

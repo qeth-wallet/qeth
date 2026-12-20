@@ -791,17 +791,18 @@ class TestLogsProperty:
 
 
 @pytest.mark.parametrize("outcome", [
-    "saving", "no_saving", "timeout", "preview_last", "preview_timeout",
+    "saving", "trezor", "no_saving", "timeout", "preview_last", "preview_timeout",
 ])
 def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
     from threading import Event
     from time import monotonic
 
-    from qeth.access_list import AccessListEstimate
+    from qeth.access_list import AccessListEstimate, AccessListSkip
     from qeth.plugins import transactions as tx
     from qeth.plugins.transactions import simulate
 
     dlg = _make_dialog(qtbot, monkeypatch, balance_raw=5_000_000)
+    dlg.configure_access_list_wallet(lambda _: outcome == "trezor")
     dlg.recipient_edit.setText("0x000000000000000000000000000000000000dEaD")
     dlg.amount_edit.setText("2")
     # This test supplies its own gas suggestion. No RPC probe should run.
@@ -819,12 +820,14 @@ def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
     if outcome not in ("preview_last", "preview_timeout"):
         release_preview.set()
 
-    def check(*args):
+    def check(chain, call, previous):
+        assert call.trezor == (outcome == "trezor")
         access_started.set()
         assert release_access.wait(5)
         if outcome != "no_saving":
-            return AccessListEstimate(access_list, (), "0x1", 123, monotonic())
-        return None
+            return AccessListEstimate(
+                access_list, (), "0x1", 123, monotonic(), 39_900, 100, outcome == "trezor")
+        return AccessListSkip.NO_SAVINGS
 
     def preview(*args, **kwargs):
         simulated.set()
@@ -851,6 +854,7 @@ def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
         qtbot.waitUntil(lambda: access_started.is_set() and simulated.is_set())
         assert not dlg.confirm_btn.isEnabled()
         assert not dlg._access_list_status.isHidden()
+        assert dlg._access_list_status.text() == "Checking gas savings. Wait to confirm."
         with qtbot.assertNotEmitted(dlg.sign_requested):
             dlg.confirm_btn.click()
         assert chosen().access_list == ()
@@ -863,10 +867,12 @@ def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
             if outcome == "preview_last":
                 release_preview.set()
         qtbot.waitUntil(dlg.confirm_btn.isEnabled)
-        assert dlg._access_list_status.isHidden()
+        assert not dlg._access_list_status.isHidden()
         with qtbot.waitSignal(dlg.sign_requested):
             dlg.confirm_btn.click()
-        if outcome not in ("saving", "preview_last"):
+        if outcome not in ("saving", "trezor", "preview_last"):
+            reason = "No gas savings found" if outcome == "no_saving" else "Gas savings check timed out"
+            assert dlg._access_list_status.text() == f"No access list. {reason}."
             assert chosen().access_list == ()
             # A result that arrives after the deadline cannot affect signing.
             release_access.set()
@@ -876,6 +882,9 @@ def test_confirmation_waits_for_access_list_check(qtbot, monkeypatch, outcome):
             assert chosen().access_list == ()
             return
         assert chosen().access_list == access_list
+        assert "100 gas (≈ 0.0000000010000001 ETH)" in dlg._access_list_status.text()
+        assert ("Trimmed to fit Trezor limits." in dlg._access_list_status.text()) == (outcome == "trezor")
+        assert dlg.max_total_lbl.text() == "≈ 0.0000003990000399 ETH"
         assert chosen().gas == 60_000
         estimate = dlg._access_list_estimate
         dlg._access_list_estimate = estimate._replace(checked_at=monotonic() - 3)

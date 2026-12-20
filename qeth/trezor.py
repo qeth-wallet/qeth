@@ -45,6 +45,7 @@ from .ledger import (
 from .address import tron_from_hex, tron_to_hex
 from .ledger_app import LedgerError, recover_parity
 from .qr.derive import derive_address
+from .access_list import fits_trezor_access_list
 from .signing import (
     MessageSigningRequest,
     Signer,
@@ -563,7 +564,7 @@ class TrezorSigner(Signer):
             raise SignerError("gas and nonce must be set before signing")
         # Before firmware 1.14, Trezor One supported only eight entries.
         # Use a conservative limit without opening a separate device session.
-        if len(req.access_list) > 8 or any(len(keys) > 8 for _, keys in req.access_list):
+        if not fits_trezor_access_list(req.access_list):
             req = replace(req, access_list=())
         path = self._path()
         nonce, gas, value = req.nonce, req.gas, req.value_wei

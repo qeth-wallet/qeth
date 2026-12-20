@@ -982,8 +982,15 @@ class MainWindow(QMainWindow):
         Air-gapped). The RPC flow leaves it None (signs as the connected
         default)."""
         watcher = self.transactions_plugin._live_watcher
-        if chain.is_evm and watcher is not None:
-            watcher.head.connect(dialog.note_chain_head)
+        if chain.is_evm:
+            def is_trezor(address: str) -> bool:
+                path = self._signing_path_for(signing_key, address)
+                account = self.store.account_for_signing(address, path)
+                return account is not None and account.get("source") == "trezor"
+
+            dialog.configure_access_list_wallet(is_trezor)
+            if watcher is not None:
+                watcher.head.connect(dialog.note_chain_head)
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.sign_requested.connect(
             lambda d=dialog, c=chain, ob=on_broadcast, of=on_fail, sk=signing_key:

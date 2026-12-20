@@ -800,6 +800,8 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     dlg = _make_dialog(qtbot, monkeypatch, balance_raw=5_000_000)
     dlg.recipient_edit.setText("0x000000000000000000000000000000000000dEaD")
     dlg.amount_edit.setText("2")
+    # This test supplies its own gas suggestion. No RPC probe should run.
+    dlg._reestimate_timer.stop()
     dlg._on_gas_suggested({
         "base_fee": 1, "gas": 60_000, "estimated_gas": 40_000,
         "max_fee_per_gas": 1_000_000_000, "max_priority_fee_per_gas": 10_000_000,
@@ -857,6 +859,7 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
         dlg.note_chain_head(ETH, 124)
         assert chosen().access_list == ()
     finally:
+        dlg._sim_debounce.stop()
         dlg._access_list_timer.stop()
         release_access.set()
         for worker in workers:

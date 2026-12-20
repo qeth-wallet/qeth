@@ -791,6 +791,7 @@ class TestLogsProperty:
 
 def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     from threading import Event
+    from time import monotonic
 
     from qeth.access_list import AccessListEstimate
     from qeth.plugins import transactions as tx
@@ -812,7 +813,7 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
     def check(*args):
         access_started.set()
         assert release_access.wait(5)
-        return AccessListEstimate(access_list, 39_900)
+        return AccessListEstimate(access_list, (), "0x1", 123, monotonic())
 
     def preview(*args, **kwargs):
         simulated.set()
@@ -827,22 +828,36 @@ def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
         workers.append(worker)
         worker.start()
 
+    def chosen():
+        return dlg.apply_access_list(dlg.finalised_request())
+
     dlg._start_worker = start
     try:
         dlg._maybe_simulate()
         qtbot.waitUntil(lambda: access_started.is_set() and simulated.is_set())
         assert dlg.confirm_btn.isEnabled()
-        assert dlg.finalised_request().access_list == ()
+        assert chosen().access_list == ()
         release_access.set()
-        qtbot.waitUntil(lambda: dlg.finalised_request().access_list == access_list)
-        assert dlg.finalised_request().gas == 60_000
+        qtbot.waitUntil(lambda: chosen().access_list == access_list)
+        assert chosen().gas == 60_000
+        estimate = dlg._access_list_estimate
+        dlg._access_list_estimate = estimate._replace(checked_at=monotonic() - 3)
+        assert chosen().access_list == ()
+        dlg._access_list_estimate = estimate._replace(logs=(("5678", (), "01"),))
+        assert chosen().access_list == ()
+        dlg._access_list_estimate = estimate
         dlg.spin_gas.setValue(39_899)
-        assert dlg.finalised_request().access_list == ()
+        assert chosen().access_list == ()
         dlg.spin_gas.setValue(60_000)
         # Edits take effect immediately, even before the preview debounce.
         dlg.amount_edit.setText("3")
-        assert dlg.finalised_request().access_list == ()
+        assert chosen().access_list == ()
+        dlg.amount_edit.setText("2")
+        assert chosen().access_list == access_list
+        dlg.note_chain_head(ETH, 124)
+        assert chosen().access_list == ()
     finally:
+        dlg._access_list_timer.stop()
         release_access.set()
         for worker in workers:
             assert worker.wait(5_000)

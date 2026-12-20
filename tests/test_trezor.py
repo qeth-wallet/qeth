@@ -255,6 +255,17 @@ def test_eip1559_tx_recovers_to_the_account(device, access_list):
     assert sign_kw["definition_source"] is not None
 
 
+@pytest.mark.parametrize("access_list", [
+    tuple((f"0x{n:040x}", ()) for n in range(1, 14)),
+    ((TO, tuple(f"0x{n:064x}" for n in range(13))),),
+])
+def test_list_over_legacy_limits_signs_as_the_original_transaction(device, access_list):
+    raw = TrezorSigner(_account()).sign(_req(access_list=access_list), _chain())
+    assert Account.recover_transaction(raw) == _address(N_PATH)
+    assert not TypedTransaction.from_bytes(HexBytes(raw)).as_dict()["accessList"]
+    assert device.calls[1][1]["access_list"] == []
+
+
 def test_legacy_tx_recovers_with_eip155_v(device):
     req = _req(chain_id=56, max_fee_per_gas=None, max_priority_fee_per_gas=None,
                gas_price=3 * 10**9)

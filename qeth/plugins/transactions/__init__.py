@@ -58,7 +58,8 @@ from ...abi import (
 )
 from ...abi_cache import AbiCache
 from ...access_list import (
-    AccessListEstimate, estimate_access_list, supports_access_list_check,
+    AccessListCall, AccessListEstimate, EventLogs, estimate_access_list, event_logs,
+    supports_access_list_check,
 )
 from ...chains import Chain
 from .contract_identity import (
@@ -4099,19 +4100,20 @@ _SimulationParams = tuple[str, str, str, int]
 
 
 class AccessListWorker(QThread):
-    """Check the original call and an access-list candidate off the UI thread."""
+    """Check or refresh a candidate without blocking the dialog."""
 
-    ready = Signal(object, object)
+    ready = Signal(object)
 
-    def __init__(self, chain: Chain, params: _SimulationParams):
+    def __init__(
+        self, chain: Chain, call: AccessListCall, previous: AccessListEstimate | None,
+    ):
         super().__init__()
         self._chain = chain
-        self._params = params
+        self._call = call
+        self._previous = previous
 
     def run(self) -> None:
-        estimate = estimate_access_list(self._chain, *self._params)
-        if estimate is not None:
-            self.ready.emit(self._params, estimate)
+        self.ready.emit(estimate_access_list(self._chain, self._call, self._previous))
 
 
 class _EventPreviewMixin:
@@ -4145,7 +4147,7 @@ class _EventPreviewMixin:
         _sim_floor_provider: Callable[[int, str, str | None], int | None] | None
 
         def _sim_params(self) -> Any: ...
-        def _check_access_list(self, params: _SimulationParams) -> None: ...
+        def _check_access_list(self) -> None: ...
         def fontMetrics(self) -> Any: ...   # noqa: N802 — the host QWidget's
 
     # How long the UI waits for a simulation before giving up. The fast
@@ -4161,6 +4163,7 @@ class _EventPreviewMixin:
                             sim_floor_provider=None) -> None:
         self._sim_tabs = tabs
         self._sim_key = None
+        self._access_list_preview: EventLogs | None = None
         self._sim_worker: SimulateWorker | None = None
         self._sim_done = True   # no sim in flight
         # (chain_id, from_addr) -> this wallet's latest confirmed block, so a
@@ -4266,13 +4269,15 @@ class _EventPreviewMixin:
         if params is None or not params[1]:   # no/invalid `to` address
             self._events.set_placeholder(self._sim_blocked_text())
             self._sim_key = None
+            self._access_list_preview = None
             self._clear_revert_warning()
             return
         if params == self._sim_key:
             return   # already simulated (or in flight) for this exact tx
         self._sim_key = params
+        self._access_list_preview = None
         self._start_event_simulation(params)
-        self._check_access_list(params)
+        self._check_access_list()
 
     def _start_event_simulation(self, params: _SimulationParams) -> None:
         # Drop any stale warning from the previous params while the new run
@@ -4366,6 +4371,9 @@ class _EventPreviewMixin:
                 )
             return
         self._events.set_logs(logs)
+        # A remote candidate cannot inherit a proof-verified preview.
+        if supports_access_list_check(self.chain) and not isinstance(logs, VerifiedLogs):
+            self._access_list_preview = event_logs(logs)
 
 
 # Self-consistent (bg, fg) pairs for the Contract: identity row. Each
@@ -5406,7 +5414,13 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         # dialog (segfault). A bound-method connection auto-disconnects.
         self._gas_worker: QThread | None = None
         self._access_list_worker: AccessListWorker | None = None
-        self._access_list_estimate: tuple[_SimulationParams, AccessListEstimate] | None = None
+        self._access_list_call: AccessListCall | None = None
+        self._access_list_estimate: AccessListEstimate | None = None
+        self._access_list_head = 0
+        self._access_list_timer = QTimer(self)
+        self._access_list_timer.setSingleShot(True)
+        self._access_list_timer.timeout.connect(self._check_access_list)
+        self.finished.connect(self._access_list_timer.stop)
         self._base_fee_wei = 0
         self._estimated_gas = 0
         self._suggested_nonce: int | None = None
@@ -5627,6 +5641,10 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         for sp in (self.spin_gas, self.spin_priority, self.spin_gas_price):
             if sp is not None:
                 sp.valueChanged.connect(self._update_max_total)
+        if self.spin_max_fee is not None:
+            for sp in (self.spin_gas, self.spin_max_fee, self.spin_priority):
+                assert sp is not None
+                sp.valueChanged.connect(self._schedule_access_list)
 
     # --- shared widget helpers -------------------------------------
 
@@ -5923,6 +5941,7 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         self._gas_ready = True
         self._on_gas_ready()
         self._update_state()
+        self._check_access_list()
 
     def _on_gas_failed(self, msg: str) -> None:
         if self._is_stale_gas():
@@ -5972,6 +5991,8 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
                 btn.setEnabled(not busy)
         self._set_fee_controls_enabled(not busy and self._gas_ready)
         self._set_inputs_enabled(not busy)
+        if not busy:
+            self._schedule_access_list()
 
     def _set_fee_controls_enabled(self, enabled: bool) -> None:
         """Enable / disable the editable fee controls — on EVM the gas limit
@@ -6011,20 +6032,74 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
 
     # --- request construction --------------------------------------
 
-    def _check_access_list(self, params: _SimulationParams) -> None:
-        if not supports_access_list_check(self.chain):
+    _ACCESS_LIST_REFRESH_MS = 1_500
+    _ACCESS_LIST_MAX_AGE_S = 2.0
+
+    def note_chain_head(self, chain: Chain, block: int) -> None:
+        if chain.chain_id != self.chain.chain_id or block <= self._access_list_head:
             return
+        self._access_list_head = block
+        estimate = self._access_list_estimate
+        if estimate is not None and estimate.block_number < block:
+            self._access_list_estimate = None
+            self._schedule_access_list()
+
+    def _schedule_access_list(self) -> None:
+        if self._gas_ready and supports_access_list_check(self.chain):
+            self._access_list_timer.start(150)
+
+    def _current_access_list_call(self) -> AccessListCall | None:
+        if not self._gas_ready or self._signing:
+            return None
+        try:
+            return AccessListCall.from_request(self.finalised_request())
+        except SignerError:
+            return None
+
+    def _check_access_list(self) -> None:
+        if (self._access_list_worker is not None
+                or not supports_access_list_check(self.chain)):
+            return
+        call = self._current_access_list_call()
+        if call is None or self._sim_key != (call.sender, call.recipient, call.data, call.value):
+            self._access_list_estimate = None
+            return
+        self._access_list_timer.stop()
+        previous = self._access_list_estimate if self._access_list_call == call else None
+        # Use the original transaction while the head is being checked.
         self._access_list_estimate = None
-        worker = AccessListWorker(self.chain, params)
+        self._access_list_call = call
+        worker = AccessListWorker(self.chain, call, previous)
         self._access_list_worker = worker
         worker.ready.connect(self._on_access_list_ready)
         self._start_worker(worker)
 
-    def _on_access_list_ready(
-        self, params: _SimulationParams, estimate: AccessListEstimate,
-    ) -> None:
-        if self.sender() is self._access_list_worker:
-            self._access_list_estimate = (params, estimate)
+    def _on_access_list_ready(self, estimate: AccessListEstimate | None) -> None:
+        if self.sender() is not self._access_list_worker:
+            return
+        self._access_list_worker = None
+        current = self._current_access_list_call()
+        if current is None:
+            return
+        if current != self._access_list_call:
+            self._schedule_access_list()
+        elif estimate is not None and estimate.block_number >= self._access_list_head:
+            self._access_list_estimate = estimate
+            self._access_list_timer.start(self._ACCESS_LIST_REFRESH_MS)
+
+    def apply_access_list(self, req: SigningRequest) -> SigningRequest:
+        """Use only a fresh candidate whose events match the displayed preview."""
+        from dataclasses import replace
+        estimate = self._access_list_estimate
+        if (estimate is not None
+                and estimate.block_number >= self._access_list_head
+                and time.monotonic() - estimate.checked_at < self._ACCESS_LIST_MAX_AGE_S
+                and AccessListCall.from_request(req) == self._access_list_call
+                and self._current_access_list_call() == self._access_list_call
+                and self._sim_key == self._sim_params()
+                and self._access_list_preview == estimate.logs):
+            return replace(req, access_list=estimate.access_list)
+        return req
 
     def _sim_params(self):
         """Tx params for the events preview, derived from ``_build_request``.
@@ -6068,15 +6143,6 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
                 self.spin_priority.value()
             )
             kwargs["gas_price"] = None
-            candidate = self._access_list_estimate
-            if candidate is not None:
-                params, estimate = candidate
-                # Edits can precede the debounced preview. Match the final
-                # call again and honor the gas limit the user reviewed.
-                if (params == (base.from_addr, base.to_addr, base.data or "0x",
-                               int(base.value_wei or 0))
-                        and estimate.gas <= kwargs["gas"]):
-                    kwargs["access_list"] = estimate.access_list
         else:
             assert self.spin_gas_price is not None
             kwargs["gas_price"] = _gwei_to_wei(self.spin_gas_price.value())

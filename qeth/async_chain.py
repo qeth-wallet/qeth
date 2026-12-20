@@ -24,7 +24,6 @@ so mypy resolves them.
 
 import asyncio
 import logging
-import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
 from . import USER_AGENT
 from .chain import ChainError, _rpc_urls, is_provider_limit_error
 from .chains import Chain
+from .retry import exponential_backoff
 
 log = logging.getLogger("qeth.async_chain")
 
@@ -121,13 +121,14 @@ async def retrying_read_rpc(
     provider = AsyncHTTPProvider(
         url,
         request_kwargs={
-            "headers": {"User-Agent": USER_AGENT},
+            "headers": {"User-Agent": USER_AGENT, "Content-Type": "application/json"},
             "timeout": aiohttp.ClientTimeout(total=0.9),
         },
         exception_retry_configuration=None,  # This provider owns the retries.
     )
 
     async def read(method: str, params: list) -> Any:
+        delays = exponential_backoff(0.1, 0.2)
         for attempt in range(3):
             try:
                 response = await provider.make_request(cast("RPCEndpoint", method), params)
@@ -143,7 +144,7 @@ async def retrying_read_rpc(
                     return response["result"]
                 if not is_provider_limit_error(error) or attempt == 2:
                     raise ChainError(error["code"], error["message"])
-            await asyncio.sleep(random.uniform(0, 0.1 * 2**attempt))
+            await asyncio.sleep(next(delays))
 
     try:
         yield read

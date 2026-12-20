@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import io
@@ -560,6 +561,10 @@ class TrezorSigner(Signer):
     def sign(self, req: SigningRequest, chain: Chain) -> bytes:
         if req.gas is None or req.nonce is None:
             raise SignerError("gas and nonce must be set before signing")
+        # Before firmware 1.14, Trezor One supported only eight entries.
+        # Use a conservative limit without opening a separate device session.
+        if len(req.access_list) > 8 or any(len(keys) > 8 for _, keys in req.access_list):
+            req = replace(req, access_list=())
         path = self._path()
         nonce, gas, value = req.nonce, req.gas, req.value_wei
         data = to_bytes(hexstr=req.data or "0x")

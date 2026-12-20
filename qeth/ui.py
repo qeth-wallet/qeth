@@ -981,6 +981,9 @@ class MainWindow(QMainWindow):
         the signer when one address is held by two signers (Ledger +
         Air-gapped). The RPC flow leaves it None (signs as the connected
         default)."""
+        watcher = self.transactions_plugin._live_watcher
+        if chain.is_evm and watcher is not None:
+            watcher.head.connect(dialog.note_chain_head)
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.sign_requested.connect(
             lambda d=dialog, c=chain, ob=on_broadcast, of=on_fail, sk=signing_key:
@@ -1379,6 +1382,8 @@ class MainWindow(QMainWindow):
             )
             return
 
+        # The unlock prompt can outlast the candidate's freshness window.
+        finalised = dialog.apply_access_list(finalised)
         dialog.set_signing_in_progress(True)
         if progress_text:                 # empty for a QR signer — it
             interaction.progress(progress_text)   # drives its own window

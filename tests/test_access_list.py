@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from itertools import islice
 from types import SimpleNamespace
 
 import aiohttp
@@ -14,7 +15,7 @@ from eth_keys import keys
 from eth_utils import keccak
 from hexbytes import HexBytes
 
-from qeth import access_list, async_chain
+from qeth import access_list, async_chain, retry
 from qeth.chain import ChainError
 from qeth.chains import DEFAULT_CHAINS
 from qeth.hot_wallet import HotWalletSigner
@@ -29,27 +30,49 @@ KEY = "0x" + "00" * 32
 LIST = ((TARGET, (KEY,)),)
 
 
-@pytest.mark.parametrize("listed_gas", [39_900, 40_000, 40_100, None])
-def test_compares_both_estimates_at_the_same_block(monkeypatch, listed_gas):
-    estimates = []
+BLOCK_HASH = "0x" + "12" * 32
+HEAD = {"number": "0x7b", "hash": BLOCK_HASH}
+CALL = access_list.AccessListCall(SENDER, TARGET, "0x1234", 42, 60_000, 7, 20, 2)
+
+
+def simulation(*, gas=40_000, status="0x1", output="0x", logs=(), parent=BLOCK_HASH):
+    return [{"parentHash": parent, "calls": [{
+        "status": status, "returnData": output, "gasUsed": hex(gas), "logs": list(logs),
+    }]}]
+
+
+@pytest.mark.parametrize("listed, same_head, expected", [
+    (simulation(gas=39_900), True, True),
+    (simulation(gas=40_000), True, False),
+    (simulation(gas=40_100), True, False),
+    (simulation(gas=39_900, status="0x0"), True, False),
+    (simulation(gas=39_900, output="0x01"), True, False),
+    (simulation(gas=39_900, logs=[{"address": TARGET, "topics": [], "data": "0x01"}]),
+     True, False),
+    (simulation(gas=39_900, parent=KEY), True, False),
+    (simulation(gas=39_900), False, False),
+])
+def test_compares_charged_gas_and_execution_on_the_same_head(
+    monkeypatch, listed, same_head, expected,
+):
+    heads = iter([HEAD, HEAD if same_head else {"number": "0x7b", "hash": KEY}])
+    calls = []
 
     async def read(method, params):
-        if method == "eth_blockNumber":
-            return "0x7b"
-        tx, block = params
-        assert block == "0x7b"
+        if method == "eth_getBlockByNumber":
+            assert params == ["latest", False]
+            return next(heads)
+        payload, block = params
+        assert block == HEAD["number"]
         if method == "eth_createAccessList":
-            assert tx == {
-                "from": SENDER, "to": TARGET, "data": "0x1234", "value": "0x2a",
-            }
+            assert payload == CALL.transaction()
             return {"accessList": access_list.rpc_access_list(LIST), "gasUsed": "0x10"}
-        assert method == "eth_estimateGas"
-        estimates.append(tx)
-        if "accessList" not in tx:
-            return hex(40_000)
-        if listed_gas is None:
-            raise RuntimeError("simulation reverted")
-        return hex(listed_gas)
+        assert method == "eth_simulateV1"
+        assert payload["validation"] is True
+        block_calls, = payload["blockStateCalls"]
+        tx, = block_calls["calls"]
+        calls.append(tx)
+        return listed if "accessList" in tx else simulation()
 
     @asynccontextmanager
     async def open_rpc(url):
@@ -57,14 +80,39 @@ def test_compares_both_estimates_at_the_same_block(monkeypatch, listed_gas):
         yield read
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    result = access_list.estimate_access_list(ETH, SENDER, TARGET, "0x1234", 42)
-    assert estimates[1] == {
-        **estimates[0], "accessList": access_list.rpc_access_list(LIST),
-    }
-    if listed_gas == 39_900:
-        assert result == access_list.AccessListEstimate(LIST, listed_gas)
-    else:
-        assert result is None
+    result = access_list.estimate_access_list(ETH, CALL)
+    assert calls == [CALL.transaction(), {
+        **CALL.transaction(), "accessList": access_list.rpc_access_list(LIST),
+    }]
+    assert (result is not None) == expected
+    if result is not None:
+        assert result.access_list == LIST
+        assert result.block_hash == BLOCK_HASH
+
+
+def test_refresh_reuses_comparison_only_for_the_same_head_hash(monkeypatch):
+    heads = iter([HEAD, {"number": HEAD["number"], "hash": KEY}])
+    simulated = []
+
+    async def read(method, params):
+        if method == "eth_getBlockByNumber":
+            return next(heads)
+        assert method == "eth_createAccessList"
+        simulated.append(True)
+        return {"accessList": []}
+
+    @asynccontextmanager
+    async def open_rpc(url):
+        yield read
+
+    monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
+    original = access_list.AccessListEstimate(LIST, (), BLOCK_HASH, 123, 0)
+    refreshed = access_list.estimate_access_list(ETH, CALL, original)
+    assert refreshed is not None and refreshed.checked_at > original.checked_at
+    assert refreshed.access_list == LIST
+    assert not simulated
+    assert access_list.estimate_access_list(ETH, CALL, refreshed) is None
+    assert simulated == [True]
 
 
 @pytest.mark.parametrize("result", [
@@ -74,8 +122,8 @@ def test_compares_both_estimates_at_the_same_block(monkeypatch, listed_gas):
 ])
 def test_skips_unusable_lists(monkeypatch, result):
     async def read(method, params):
-        if method == "eth_blockNumber":
-            return "0x7b"
+        if method == "eth_getBlockByNumber":
+            return HEAD
         assert method == "eth_createAccessList"
         return result
 
@@ -84,7 +132,7 @@ def test_skips_unusable_lists(monkeypatch, result):
         yield read
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    assert access_list.estimate_access_list(ETH, SENDER, TARGET, "0x1234", 42) is None
+    assert access_list.estimate_access_list(ETH, CALL) is None
 
 
 def test_access_list_is_signed_and_serialized_by_both_paths(monkeypatch):
@@ -112,7 +160,6 @@ def test_access_list_is_signed_and_serialized_by_both_paths(monkeypatch):
         signed_eip1559_tx(req, ETH.chain_id, wrong_sig.v, wrong_sig.r, wrong_sig.s)
 
 
-
 def test_retries_transient_failures_with_exponential_full_jitter(monkeypatch):
     async_chain._ensure_async_imports()
     responses = iter([
@@ -134,7 +181,7 @@ def test_retries_transient_failures_with_exponential_full_jitter(monkeypatch):
         return 0
 
     monkeypatch.setattr(async_chain.AsyncHTTPProvider, "make_request", request_once)
-    monkeypatch.setattr(async_chain, "random", SimpleNamespace(uniform=jitter))
+    monkeypatch.setattr(retry, "random", SimpleNamespace(uniform=jitter))
 
     async def read():
         async with async_chain.retrying_read_rpc(ETH.rpc_url) as rpc:
@@ -147,20 +194,28 @@ def test_retries_transient_failures_with_exponential_full_jitter(monkeypatch):
     assert backoffs == [(0, 0.1), (0, 0.2)]
 
 
-def test_deadline_covers_access_list_and_both_estimates(monkeypatch):
+def test_backoff_caps_full_jitter(monkeypatch):
+    monkeypatch.setattr(retry, "random", SimpleNamespace(uniform=lambda lo, hi: (lo, hi)))
+    assert list(islice(retry.exponential_backoff(0.25, 0.75), 5)) == [
+        (0, 0.25), (0, 0.5), (0, 0.75), (0, 0.75), (0, 0.75),
+    ]
+
+
+def test_deadline_covers_access_list_and_both_simulations(monkeypatch):
     started = []
     closed = []
 
     async def read(method, params):
-        if method == "eth_blockNumber":
-            return "0x7b"
+        if method == "eth_getBlockByNumber":
+            return HEAD
         if method == "eth_createAccessList":
             return {"accessList": access_list.rpc_access_list(LIST)}
-        if "accessList" not in params[0]:
-            return hex(40_000)
+        tx, = params[0]["blockStateCalls"][0]["calls"]
+        if "accessList" not in tx:
+            return simulation()
         started.append(True)
         await asyncio.sleep(60)
-        pytest.fail("the probe must cancel the stalled estimate")
+        pytest.fail("the probe must cancel the stalled simulation")
 
     @asynccontextmanager
     async def open_rpc(url):
@@ -171,5 +226,5 @@ def test_deadline_covers_access_list_and_both_estimates(monkeypatch):
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
     monkeypatch.setattr(access_list, "_PROBE_BUDGET_SECONDS", 0.05)
-    assert access_list.estimate_access_list(ETH, SENDER, TARGET, "0x1234", 42) is None
+    assert access_list.estimate_access_list(ETH, CALL) is None
     assert started == closed == [True]

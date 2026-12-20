@@ -34,7 +34,7 @@ from eth_utils import to_checksum_address
 from PySide6.QtCore import QObject, QThread, Signal
 
 from . import QULONGLONG
-from .access_list import AccessList, rpc_access_list
+from .access_list import AccessList, parse_access_list, rpc_access_list
 from .tron.client import TronClient, TronError, TronTransportError
 from .tron.fees import build_tx
 from .tron.tx import Contract as TronContract, TronTx, recover_signer, signed_transaction
@@ -72,6 +72,8 @@ class SigningRequest:
     # initiated requests (e.g. the user clicked Send in the UI).
     origin: str | None = None
     access_list: AccessList = ()
+    # A dapp-supplied candidate stays separate from the list approved for signing.
+    requested_access_list: AccessList = ()
 
 
 def _hex_to_int(v) -> int | None:
@@ -102,6 +104,11 @@ def parse_send_transaction_params(
     from_addr = to_checksum_address(p["from"])
     to_raw = p.get("to")
     to_addr = to_checksum_address(to_raw) if to_raw else None
+    entries = p.get("accessList")
+    try:
+        access_list = parse_access_list(entries) if entries is not None else ()
+    except ValueError as exc:
+        raise SignerError(f"invalid accessList: {exc}") from exc
     return SigningRequest(
         chain_id=chain_id,
         from_addr=from_addr,
@@ -114,6 +121,7 @@ def parse_send_transaction_params(
         gas_price=_hex_to_int(p.get("gasPrice")),
         nonce=_hex_to_int(p.get("nonce")),
         origin=origin,
+        requested_access_list=access_list,
     )
 
 

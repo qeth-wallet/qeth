@@ -1,4 +1,4 @@
-"""Best-effort fee comparison for an automatically generated access list."""
+"""Best-effort fee comparison for a dapp-supplied or generated access list."""
 
 import asyncio
 from collections.abc import Iterable, Mapping
@@ -42,6 +42,7 @@ class AccessListCall(NamedTuple):
     nonce: int
     fee_cap: int
     tip: int
+    requested_access_list: AccessList = ()
 
     @classmethod
     def from_request(cls, req: "SigningRequest") -> "AccessListCall | None":
@@ -49,7 +50,8 @@ class AccessListCall(NamedTuple):
                 or not req.max_fee_per_gas or req.max_priority_fee_per_gas is None):
             return None
         return cls(req.from_addr, req.to_addr, req.data or "0x", req.value_wei,
-                   req.gas, req.nonce, req.max_fee_per_gas, req.max_priority_fee_per_gas)
+                   req.gas, req.nonce, req.max_fee_per_gas, req.max_priority_fee_per_gas,
+                   req.requested_access_list)
 
     def transaction(self) -> dict:
         return {"from": self.sender, "to": self.recipient, "data": self.data,
@@ -94,22 +96,20 @@ class _Simulation(NamedTuple):
                    event_logs(call["logs"]))
 
 
-def _parse_access_list(result: object) -> AccessList:
-    if not isinstance(result, Mapping) or result.get("error"):
-        return ()
-    entries = result.get("accessList")
+def parse_access_list(entries: object) -> AccessList:
+    """Validate RPC access-list entries and preserve their order and multiplicity."""
     if not isinstance(entries, (list, tuple)):
-        return ()
+        raise ValueError("expected an access-list array")
     parsed = []
     for entry in entries:
         if not isinstance(entry, Mapping):
-            return ()
+            raise ValueError("expected an access-list entry object")
         addr, keys = entry.get("address"), entry.get("storageKeys")
         if (not isinstance(addr, str) or not is_hex_address(addr)
                 or not isinstance(keys, (list, tuple))
                 or any(not isinstance(k, str) or len(k) != 66
                        or not k.startswith("0x") or not is_hex(k) for k in keys)):
-            return ()
+            raise ValueError("entries need an address and an array of 32-byte storage keys")
         parsed.append((to_checksum_address(addr), tuple(keys)))
     return tuple(parsed)
 
@@ -127,9 +127,14 @@ async def _compare_access_list(
         if previous is not None and previous.block_hash == block_hash:
             return previous._replace(checked_at=monotonic())
         tx = call.transaction()
-        access_list = _parse_access_list(await read("eth_createAccessList", [tx, block]))
+        access_list = call.requested_access_list
         if not access_list:
-            return None
+            result = await read("eth_createAccessList", [tx, block])
+            if not isinstance(result, Mapping) or result.get("error"):
+                return None
+            access_list = parse_access_list(result.get("accessList"))
+            if not access_list:
+                return None
 
         async def simulate(transaction: dict) -> _Simulation | None:
             blocks = await read("eth_simulateV1", [{

@@ -20,7 +20,8 @@ from qeth.chain import ChainError
 from qeth.chains import DEFAULT_CHAINS
 from qeth.hot_wallet import HotWalletSigner
 from qeth.signing import (
-    SignerError, SigningRequest, signed_eip1559_tx, unsigned_eip1559_tx,
+    SignerError, SigningRequest, parse_send_transaction_params, signed_eip1559_tx,
+    unsigned_eip1559_tx,
 )
 
 ETH = DEFAULT_CHAINS[0]
@@ -41,6 +42,7 @@ def simulation(*, gas=40_000, status="0x1", output="0x", logs=(), parent=BLOCK_H
     }]}]
 
 
+@pytest.mark.parametrize("dapp_supplies_list", [False, True])
 @pytest.mark.parametrize("listed, same_head, expected", [
     (simulation(gas=39_900), True, True),
     (simulation(gas=40_000), True, False),
@@ -53,8 +55,15 @@ def simulation(*, gas=40_000, status="0x1", output="0x", logs=(), parent=BLOCK_H
     (simulation(gas=39_900), False, False),
 ])
 def test_compares_charged_gas_and_execution_on_the_same_head(
-    monkeypatch, listed, same_head, expected,
+    monkeypatch, listed, same_head, expected, dapp_supplies_list,
 ):
+    call = CALL
+    if dapp_supplies_list:
+        request = parse_send_transaction_params([{
+            **CALL.transaction(), "accessList": access_list.rpc_access_list(LIST),
+        }], ETH.chain_id)
+        call = access_list.AccessListCall.from_request(request)
+        assert call is not None and call.requested_access_list == LIST
     heads = iter([HEAD, HEAD if same_head else {"number": "0x7b", "hash": KEY}])
     calls = []
 
@@ -65,6 +74,7 @@ def test_compares_charged_gas_and_execution_on_the_same_head(
         payload, block = params
         assert block == HEAD["number"]
         if method == "eth_createAccessList":
+            assert not dapp_supplies_list
             assert payload == CALL.transaction()
             return {"accessList": access_list.rpc_access_list(LIST), "gasUsed": "0x10"}
         assert method == "eth_simulateV1"
@@ -80,7 +90,7 @@ def test_compares_charged_gas_and_execution_on_the_same_head(
         yield read
 
     monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
-    result = access_list.estimate_access_list(ETH, CALL)
+    result = access_list.estimate_access_list(ETH, call)
     assert calls == [CALL.transaction(), {
         **CALL.transaction(), "accessList": access_list.rpc_access_list(LIST),
     }]

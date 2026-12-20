@@ -787,3 +787,62 @@ class TestLogsProperty:
                  "topics": ["0x" + "00" * 32], "data": "0x"}]
         dlg._events.set_logs(fake)
         assert dlg._logs == fake
+
+
+def test_access_list_runs_alongside_preview_and_is_optional(qtbot, monkeypatch):
+    from threading import Event
+
+    from qeth.access_list import AccessListEstimate
+    from qeth.plugins import transactions as tx
+    from qeth.plugins.transactions import simulate
+
+    dlg = _make_dialog(qtbot, monkeypatch, balance_raw=5_000_000)
+    dlg.recipient_edit.setText("0x000000000000000000000000000000000000dEaD")
+    dlg.amount_edit.setText("2")
+    dlg._on_gas_suggested({
+        "base_fee": 1, "gas": 60_000, "estimated_gas": 40_000,
+        "max_fee_per_gas": 1_000_000_000, "max_priority_fee_per_gas": 10_000_000,
+        "nonce": 3,
+    })
+    access_list = ((USDC_CONTRACT, ("0x" + "00" * 32,)),)
+    access_started = Event()
+    release_access = Event()
+    simulated = Event()
+
+    def check(*args):
+        access_started.set()
+        assert release_access.wait(5)
+        return AccessListEstimate(access_list, 39_900)
+
+    def preview(*args, **kwargs):
+        simulated.set()
+        return []
+
+    monkeypatch.setattr(tx, "estimate_access_list", check)
+    monkeypatch.setattr(simulate, "simulation_available", lambda _: True)
+    monkeypatch.setattr(simulate, "simulate_logs", preview)
+    workers = []
+
+    def start(worker):
+        workers.append(worker)
+        worker.start()
+
+    dlg._start_worker = start
+    try:
+        dlg._maybe_simulate()
+        qtbot.waitUntil(lambda: access_started.is_set() and simulated.is_set())
+        assert dlg.confirm_btn.isEnabled()
+        assert dlg.finalised_request().access_list == ()
+        release_access.set()
+        qtbot.waitUntil(lambda: dlg.finalised_request().access_list == access_list)
+        assert dlg.finalised_request().gas == 60_000
+        dlg.spin_gas.setValue(39_899)
+        assert dlg.finalised_request().access_list == ()
+        dlg.spin_gas.setValue(60_000)
+        # Edits take effect immediately, even before the preview debounce.
+        dlg.amount_edit.setText("3")
+        assert dlg.finalised_request().access_list == ()
+    finally:
+        release_access.set()
+        for worker in workers:
+            assert worker.wait(5_000)

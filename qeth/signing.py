@@ -34,6 +34,7 @@ from eth_utils import to_checksum_address
 from PySide6.QtCore import QObject, QThread, Signal
 
 from . import QULONGLONG
+from .access_list import AccessList, rpc_access_list
 from .tron.client import TronClient, TronError, TronTransportError
 from .tron.fees import build_tx
 from .tron.tx import Contract as TronContract, TronTx, recover_signer, signed_transaction
@@ -70,6 +71,7 @@ class SigningRequest:
     # from the incoming request headers. ``None`` for locally
     # initiated requests (e.g. the user clicked Send in the UI).
     origin: str | None = None
+    access_list: AccessList = ()
 
 
 def _hex_to_int(v) -> int | None:
@@ -399,7 +401,9 @@ def unsigned_eip1559_tx(req: SigningRequest, chain_id: int) -> bytes:
     return b"\x02" + rlp.encode([
         chain_id, req.nonce, req.max_priority_fee_per_gas, req.max_fee_per_gas,
         req.gas, to_bytes(hexstr=req.to_addr) if req.to_addr else b"",
-        req.value_wei, to_bytes(hexstr=req.data or "0x"), [],
+        req.value_wei, to_bytes(hexstr=req.data or "0x"),
+        [[to_bytes(hexstr=address), [to_bytes(hexstr=key) for key in keys]]
+         for address, keys in req.access_list],
     ])
 
 
@@ -427,7 +431,7 @@ def signed_eip1559_tx(
     encoder yields bytes identical to a locally-signed tx."""
     from eth_account.typed_transactions import TypedTransaction
     from eth_utils import to_bytes
-    return TypedTransaction.from_dict({
+    raw = TypedTransaction.from_dict({
         "type": 2,
         "chainId": chain_id,
         "nonce": req.nonce,
@@ -439,10 +443,15 @@ def signed_eip1559_tx(
         "to": to_checksum_address(req.to_addr) if req.to_addr else "",
         "value": req.value_wei,
         "data": to_bytes(hexstr=req.data or "0x"),
-        "accessList": [],
+        "accessList": rpc_access_list(req.access_list),
         "v": v - 27 if v >= 27 else v,
         "r": r, "s": s,
     }).encode()
+    if req.access_list:
+        from eth_account import Account
+        if Account.recover_transaction(raw).lower() != req.from_addr.lower():
+            raise SignerError("The device signature does not match the transaction with its access list")
+    return raw
 
 
 def signed_legacy_tx(req: SigningRequest, v: int, r: int, s: int) -> bytes:

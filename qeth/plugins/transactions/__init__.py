@@ -57,6 +57,10 @@ from ...abi import (
     RoutedAbiSource, TronAbiSource, decode_call, decode_event, selector_names,
 )
 from ...abi_cache import AbiCache
+from ...access_list import (
+    AccessListEstimate, estimate_access_list, supports_access_list_check,
+)
+from ...chains import Chain
 from .contract_identity import (
     ContractIdentityCache, ContractIdentitySource, TronIdentitySource,
     describe_identity,
@@ -4091,6 +4095,25 @@ class _EventsView(QWidget):
         return {"symbol": entry.symbol, "decimals": decimals}
 
 
+_SimulationParams = tuple[str, str, str, int]
+
+
+class AccessListWorker(QThread):
+    """Check the original call and an access-list candidate off the UI thread."""
+
+    ready = Signal(object, object)
+
+    def __init__(self, chain: Chain, params: _SimulationParams):
+        super().__init__()
+        self._chain = chain
+        self._params = params
+
+    def run(self) -> None:
+        estimate = estimate_access_list(self._chain, *self._params)
+        if estimate is not None:
+            self.ready.emit(self._params, estimate)
+
+
 class _EventPreviewMixin:
     """Adds an 'Events' tab — backed by local revm simulation — to a
     signing dialog (Send / dapp-Sign). The dialog wraps its existing
@@ -4122,6 +4145,7 @@ class _EventPreviewMixin:
         _sim_floor_provider: Callable[[int, str, str | None], int | None] | None
 
         def _sim_params(self) -> Any: ...
+        def _check_access_list(self, params: _SimulationParams) -> None: ...
         def fontMetrics(self) -> Any: ...   # noqa: N802 — the host QWidget's
 
     # How long the UI waits for a simulation before giving up. The fast
@@ -4247,6 +4271,10 @@ class _EventPreviewMixin:
         if params == self._sim_key:
             return   # already simulated (or in flight) for this exact tx
         self._sim_key = params
+        self._start_event_simulation(params)
+        self._check_access_list(params)
+
+    def _start_event_simulation(self, params: _SimulationParams) -> None:
         # Drop any stale warning from the previous params while the new run
         # is in flight; _on_sim_ready re-raises it if this tx also reverts.
         self._clear_revert_warning()
@@ -5377,6 +5405,8 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         # so a worker that outlives a closed dialog would fire into the deleted
         # dialog (segfault). A bound-method connection auto-disconnects.
         self._gas_worker: QThread | None = None
+        self._access_list_worker: AccessListWorker | None = None
+        self._access_list_estimate: tuple[_SimulationParams, AccessListEstimate] | None = None
         self._base_fee_wei = 0
         self._estimated_gas = 0
         self._suggested_nonce: int | None = None
@@ -5981,6 +6011,21 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
 
     # --- request construction --------------------------------------
 
+    def _check_access_list(self, params: _SimulationParams) -> None:
+        if not supports_access_list_check(self.chain):
+            return
+        self._access_list_estimate = None
+        worker = AccessListWorker(self.chain, params)
+        self._access_list_worker = worker
+        worker.ready.connect(self._on_access_list_ready)
+        self._start_worker(worker)
+
+    def _on_access_list_ready(
+        self, params: _SimulationParams, estimate: AccessListEstimate,
+    ) -> None:
+        if self.sender() is self._access_list_worker:
+            self._access_list_estimate = (params, estimate)
+
     def _sim_params(self):
         """Tx params for the events preview, derived from ``_build_request``.
         Raises SignerError (caught by the mixin) until the inputs are a
@@ -6023,6 +6068,15 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
                 self.spin_priority.value()
             )
             kwargs["gas_price"] = None
+            candidate = self._access_list_estimate
+            if candidate is not None:
+                params, estimate = candidate
+                # Edits can precede the debounced preview. Match the final
+                # call again and honor the gas limit the user reviewed.
+                if (params == (base.from_addr, base.to_addr, base.data or "0x",
+                               int(base.value_wei or 0))
+                        and estimate.gas <= kwargs["gas"]):
+                    kwargs["access_list"] = estimate.access_list
         else:
             assert self.spin_gas_price is not None
             kwargs["gas_price"] = _gwei_to_wei(self.spin_gas_price.value())

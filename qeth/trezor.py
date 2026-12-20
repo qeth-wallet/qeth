@@ -574,13 +574,20 @@ class TrezorSigner(Signer):
             max_fee, tip = req.max_fee_per_gas, req.max_priority_fee_per_gas
 
             def sign_1559(session: Any) -> tuple[int, bytes, bytes]:
+                from trezorlib.messages import EthereumAccessList
+                access_list = [
+                    EthereumAccessList(address=address, storage_keys=[
+                        to_bytes(hexstr=key) for key in keys])
+                    for address, keys in req.access_list
+                ]
                 ethereum = _ethereum()
                 _require_holds(session, req.from_addr, path)
                 return _sign_with_definitions(lambda source: ethereum.sign_tx_eip1559(
                     session, _address_n(path), nonce=nonce, gas_limit=gas,
                     to=to, value=value, data=data,
                     chain_id=chain.chain_id, max_gas_fee=max_fee,
-                    max_priority_fee=tip, supports_definition_request=True,
+                    max_priority_fee=tip, access_list=access_list,
+                    supports_definition_request=True,
                     definition_source=source))
 
             v, r, s = self._run(sign_1559)

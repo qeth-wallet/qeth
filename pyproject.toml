@@ -215,6 +215,7 @@ files = [
     # --- Qt-free core (fully checked) ---
     "qeth/__init__.py",
     "qeth/chain.py",
+    "qeth/access_list.py",
     "qeth/async_chain.py",
     "qeth/chains.py",
     "qeth/address.py",

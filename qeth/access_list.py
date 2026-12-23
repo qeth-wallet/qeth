@@ -107,14 +107,21 @@ def fits_trezor_access_list(entries: AccessList) -> bool:
         len(keys) <= _TREZOR_LIMIT for _, keys in entries)
 
 
-def _trim_for_trezor(entries: AccessList, call: AccessListCall) -> AccessList:
-    # The sender and recipient are already warm. Eight keys cannot offset the
-    # address charge there. For the remaining addresses, prefer more keys.
+def _trim_warm(entries: AccessList, call: AccessListCall, miner: str | None) -> AccessList:
+    # A warm address costs 2,400 gas to list. Even a first-touch SSTORE
+    # saves at most 200 per key. Trezor can keep at most eight keys.
     warm = {call.sender.lower(), call.recipient.lower()}
+    if miner:
+        warm.add(miner.lower())
+    return tuple((addr, keys) for addr, keys in entries
+                 if addr.lower() not in warm or (not call.trezor and len(keys) > 12))
+
+
+def _trim_for_trezor(entries: AccessList) -> AccessList:
+    # Prefer more keys when only a subset fits the device.
     keys_by_address: dict[str, dict[str, str]] = {}
     for addr, keys in entries:
-        if addr.lower() not in warm:
-            keys_by_address.setdefault(addr, {}).update((key.lower(), key) for key in keys)
+        keys_by_address.setdefault(addr, {}).update((key.lower(), key) for key in keys)
     trimmed = [(addr, tuple(keys.values())[:_TREZOR_LIMIT])
                for addr, keys in keys_by_address.items()]
     trimmed.sort(key=lambda entry: len(entry[1]), reverse=True)
@@ -170,18 +177,21 @@ async def _compare_access_list(
         tx = call.transaction()
         access_list = call.requested_access_list
         if not access_list:
-            result = await read("eth_createAccessList", [tx, block])
+            # Discovery executes on the parent. If the base fee fell, only
+            # discovery may need a higher cap. Simulate the original fees below.
+            base_fee = int(head.get("baseFeePerGas") or "0x0", 16)
+            discovery = {**tx, "maxFeePerGas": hex(max(call.fee_cap, base_fee))}
+            result = await read("eth_createAccessList", [discovery, block])
             if not isinstance(result, Mapping) or result.get("error"):
                 return AccessListSkip.UNAVAILABLE
             access_list = parse_access_list(result.get("accessList"))
-            if not access_list:
-                return AccessListSkip.NO_SAVINGS
 
         trimmed = call.trezor and not fits_trezor_access_list(access_list)
+        access_list = _trim_warm(access_list, call, head.get("miner"))
+        if not access_list:
+            return AccessListSkip.TREZOR if trimmed else AccessListSkip.NO_SAVINGS
         if trimmed:
-            access_list = _trim_for_trezor(access_list, call)
-            if not access_list:
-                return AccessListSkip.TREZOR
+            access_list = _trim_for_trezor(access_list)
 
         async def simulate(transaction: dict) -> _Simulation | None:
             blocks = await read("eth_simulateV1", [{

@@ -28,7 +28,8 @@ ETH = DEFAULT_CHAINS[0]
 SENDER = "0x0000000000000000000000000000000000001234"
 TARGET = "0x0000000000000000000000000000000000005678"
 KEY = "0x" + "00" * 32
-LIST = ((TARGET, (KEY,)),)
+COLD = "0x" + "33" * 20
+LIST = ((COLD, (KEY,)),)
 
 
 BLOCK_HASH = "0x" + "12" * 32
@@ -172,7 +173,7 @@ def test_access_list_is_signed_and_serialized_by_both_paths(monkeypatch):
     assert signed_tx_uses_access_list("0xdead") is None
     decoded = TypedTransaction.from_bytes(HexBytes(signed)).as_dict()
     assert list(decoded["accessList"][0]["storageKeys"]) == [0]
-    assert decoded["accessList"][0]["address"] == bytes.fromhex(TARGET[2:])
+    assert decoded["accessList"][0]["address"] == bytes.fromhex(COLD[2:])
     empty_list_tx = unsigned_eip1559_tx(replace(req, access_list=()), ETH.chain_id)
     wrong_sig = key.sign_msg_hash(keccak(empty_list_tx))
     with pytest.raises(SignerError, match="signature does not match"):
@@ -289,3 +290,65 @@ def test_simulates_exact_trimmed_trezor_candidate(monkeypatch, dapp_supplies_lis
         assert result.gas_saved == 100
     else:
         assert result is expected
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+@pytest.mark.parametrize("trezor", [False, True])
+def test_prunes_warm_entries_before_comparing_wallet_calls(monkeypatch, supplied, trezor):
+    miner = "0x" + "ab" * 20
+    entries = ((SENDER, ()), (TARGET, (KEY,)), (miner, ()), (COLD, ()))
+    call = CALL._replace(trezor=trezor, requested_access_list=entries if supplied else ())
+    simulations = []
+
+    async def read(method, params):
+        if method == "eth_getBlockByNumber":
+            return {**HEAD, "miner": miner.upper(), "baseFeePerGas": "0x16"}
+        if method == "eth_createAccessList":
+            assert not supplied
+            assert params[0] == {**CALL.transaction(), "maxFeePerGas": "0x16"}
+            return {"accessList": access_list.rpc_access_list(entries)}
+        assert method == "eth_simulateV1"
+        tx, = params[0]["blockStateCalls"][0]["calls"]
+        simulations.append(tx)
+        return simulation(gas=25_714 if "accessList" in tx else 25_814)
+
+    @asynccontextmanager
+    async def open_rpc(url):
+        yield read
+
+    monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
+    result = access_list.estimate_access_list(ETH, call)
+    expected = ((COLD, ()),)
+    assert simulations == [CALL.transaction(), {
+        **CALL.transaction(), "accessList": access_list.rpc_access_list(expected),
+    }]
+    assert isinstance(result, access_list.AccessListEstimate)
+    assert result.access_list == expected
+    assert result.gas_saved == 100
+    assert not result.trimmed  # No Trezor limit was exceeded.
+
+
+@pytest.mark.parametrize("count", [12, 13])
+def test_warm_destination_break_even(monkeypatch, count):
+    entries = ((TARGET, tuple(f"0x{i:064x}" for i in range(count))),)
+    simulations = []
+
+    async def read(method, params):
+        if method == "eth_getBlockByNumber":
+            return HEAD
+        tx, = params[0]["blockStateCalls"][0]["calls"]
+        simulations.append(tx)
+        return simulation(gas=39_800 if "accessList" in tx else 40_000)
+
+    @asynccontextmanager
+    async def open_rpc(url):
+        yield read
+
+    monkeypatch.setattr(access_list, "retrying_read_rpc", open_rpc)
+    result = access_list.estimate_access_list(ETH, CALL._replace(requested_access_list=entries))
+    if count == 12:
+        assert not simulations
+        assert result is access_list.AccessListSkip.NO_SAVINGS
+    else:
+        assert isinstance(result, access_list.AccessListEstimate)
+        assert result.access_list == entries

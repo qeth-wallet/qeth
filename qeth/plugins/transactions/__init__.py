@@ -57,6 +57,12 @@ from ...abi import (
     RoutedAbiSource, TronAbiSource, decode_call, decode_event, selector_names,
 )
 from ...abi_cache import AbiCache
+from ...access_list import (
+    ACCESS_LIST_BUDGET_SECONDS, AccessListCall, AccessListEstimate, AccessListResult,
+    AccessListSkip, EventLogs, estimate_access_list, event_logs,
+    supports_access_list_check,
+)
+from ...chains import Chain
 from .contract_identity import (
     ContractIdentityCache, ContractIdentitySource, TronIdentitySource,
     describe_identity,
@@ -74,6 +80,7 @@ from ...explorer import explorer_url
 from .live_watcher import LiveWatcher, PendingTx
 from ...signing import (
     ReplacementFloor, SignerError, SigningRequest, TronSigningRequest,
+    signed_tx_uses_access_list,
 )
 from ...formatting import format_balance, transfer_notice
 from ...formatting import format_datetime as _format_datetime
@@ -1868,6 +1875,7 @@ class TransactionsPlugin(Plugin):
             success=True,            # placeholder until the receipt lands
             pending=True,
             raw_signed=raw_signed,
+            access_list_used=signed_tx_uses_access_list(raw_signed),
         )
         self._insert_pending(pending, chain)
 
@@ -4091,6 +4099,26 @@ class _EventsView(QWidget):
         return {"symbol": entry.symbol, "decimals": decimals}
 
 
+_SimulationParams = tuple[str, str, str, int]
+
+
+class AccessListWorker(QThread):
+    """Check or refresh a candidate without blocking the dialog."""
+
+    ready = Signal(object)
+
+    def __init__(
+        self, chain: Chain, call: AccessListCall, previous: AccessListEstimate | None,
+    ):
+        super().__init__()
+        self._chain = chain
+        self._call = call
+        self._previous = previous
+
+    def run(self) -> None:
+        self.ready.emit(estimate_access_list(self._chain, self._call, self._previous))
+
+
 class _EventPreviewMixin:
     """Adds an 'Events' tab — backed by local revm simulation — to a
     signing dialog (Send / dapp-Sign). The dialog wraps its existing
@@ -4122,6 +4150,8 @@ class _EventPreviewMixin:
         _sim_floor_provider: Callable[[int, str, str | None], int | None] | None
 
         def _sim_params(self) -> Any: ...
+        def _check_access_list(self) -> None: ...
+        def _finish_access_list(self) -> None: ...
         def fontMetrics(self) -> Any: ...   # noqa: N802 — the host QWidget's
 
     # How long the UI waits for a simulation before giving up. The fast
@@ -4137,6 +4167,7 @@ class _EventPreviewMixin:
                             sim_floor_provider=None) -> None:
         self._sim_tabs = tabs
         self._sim_key = None
+        self._access_list_preview: EventLogs | None = None
         self._sim_worker: SimulateWorker | None = None
         self._sim_done = True   # no sim in flight
         # (chain_id, from_addr) -> this wallet's latest confirmed block, so a
@@ -4242,11 +4273,17 @@ class _EventPreviewMixin:
         if params is None or not params[1]:   # no/invalid `to` address
             self._events.set_placeholder(self._sim_blocked_text())
             self._sim_key = None
+            self._access_list_preview = None
             self._clear_revert_warning()
             return
         if params == self._sim_key:
             return   # already simulated (or in flight) for this exact tx
         self._sim_key = params
+        self._access_list_preview = None
+        self._start_event_simulation(params)
+        self._check_access_list()
+
+    def _start_event_simulation(self, params: _SimulationParams) -> None:
         # Drop any stale warning from the previous params while the new run
         # is in flight; _on_sim_ready re-raises it if this tx also reverts.
         self._clear_revert_warning()
@@ -4298,12 +4335,17 @@ class _EventPreviewMixin:
             "(simulation timed out — this RPC is too slow to fork and "
             "doesn't support eth_simulateV1; previews need a faster RPC)"
         )
+        self._finish_access_list()
 
     def _on_sim_ready(self, key, logs) -> None:
         if key != self._sim_key or self._sim_done:
             return   # superseded by a newer sim, or already timed out
         self._sim_done = True
         self._detach_sim()
+        self._render_sim_result(logs)
+        self._finish_access_list()
+
+    def _render_sim_result(self, logs) -> None:
         from .simulate import (
             RemoteLogs, RevertNote, SimulationNote, VerifiedLogs)
         if isinstance(logs, RevertNote):
@@ -4338,6 +4380,9 @@ class _EventPreviewMixin:
                 )
             return
         self._events.set_logs(logs)
+        # A remote candidate cannot inherit a proof-verified preview.
+        if supports_access_list_check(self.chain) and not isinstance(logs, VerifiedLogs):
+            self._access_list_preview = event_logs(logs)
 
 
 # Self-consistent (bg, fg) pairs for the Contract: identity row. Each
@@ -4423,6 +4468,31 @@ def _make_identity_row(*, to_addr: str | None, chain,
         start_worker(worker)
 
     return label, kick
+
+
+class AccessListStatusWorker(QThread):
+    """Look up the signed envelope fields for an older transaction."""
+
+    ready = Signal(object)
+
+    def __init__(self, chain: Chain, tx_hash: str):
+        super().__init__()
+        self._chain = chain
+        self._tx_hash = tx_hash
+
+    def run(self) -> None:
+        used = None
+        try:
+            tx = EthClient(self._chain).rpc("eth_getTransactionByHash", [self._tx_hash])
+            if tx is not None:
+                entries = tx.get("accessList")
+                if isinstance(entries, (list, tuple)):
+                    used = bool(entries)
+                elif tx.get("type") in ("0x0", "0x00", 0):
+                    used = False
+        except Exception:
+            pass
+        self.ready.emit(used)
 
 
 class TransactionDetailsDialog(Dialog):
@@ -4628,6 +4698,19 @@ class TransactionDetailsDialog(Dialog):
                 fee_text += f"  ({_format_usd(usd)})"
             form.addRow("Fee paid:", self._value_label(fee_text))
 
+        if chain.is_evm:
+            used = tx.access_list_used
+            if used is None and tx.raw_signed is not None:
+                used = signed_tx_uses_access_list(tx.raw_signed)
+            self._access_list_value = self._value_label("")
+            form.addRow("Access list:", self._access_list_value)
+            self._set_access_list_used(used)
+            if used is None and not tx.dropped:
+                self._access_list_value.setText("Checking…")
+                status_worker = AccessListStatusWorker(chain, tx.hash)
+                status_worker.ready.connect(self._set_access_list_used)
+                self._start_worker(status_worker)
+
         # Decoded call sits below the form: label on its own line,
         # then the QTextEdit (read-only, with the call rendered as
         # HTML via setHtml) underneath claiming leftover vertical
@@ -4714,6 +4797,10 @@ class TransactionDetailsDialog(Dialog):
             logs_worker = LogsFetchWorker(chain, tx.hash)
             logs_worker.ready.connect(self._events.set_logs)
             self._start_worker(logs_worker)
+
+    def _set_access_list_used(self, used: bool | None) -> None:
+        self._access_list_value.setText(
+            "Used" if used is True else "None" if used is False else "Could not verify")
 
     def _calldata(self) -> str:
         """The tx's calldata as a decoder should read it — on Tron with the
@@ -5377,6 +5464,21 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         # so a worker that outlives a closed dialog would fire into the deleted
         # dialog (segfault). A bound-method connection auto-disconnects.
         self._gas_worker: QThread | None = None
+        self._access_list_worker: AccessListWorker | None = None
+        self._access_list_call: AccessListCall | None = None
+        self._access_list_estimate: AccessListEstimate | None = None
+        self._access_list_skip = AccessListSkip.UNAVAILABLE
+        self._trezor_access_list = False
+        self._access_list_head = 0
+        self._access_list_deadline = QTimer(self)
+        self._access_list_deadline.setSingleShot(True)
+        self._access_list_deadline.setTimerType(Qt.TimerType.PreciseTimer)
+        self._access_list_deadline.timeout.connect(self._on_access_list_timeout)
+        self.finished.connect(self._access_list_deadline.stop)
+        self._access_list_timer = QTimer(self)
+        self._access_list_timer.setSingleShot(True)
+        self._access_list_timer.timeout.connect(self._check_access_list)
+        self.finished.connect(self._access_list_timer.stop)
         self._base_fee_wei = 0
         self._estimated_gas = 0
         self._suggested_nonce: int | None = None
@@ -5485,6 +5587,9 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         summary.setHorizontalSpacing(16)
         self.max_total_lbl = self._value_label("—")
         summary.addRow("Expected fee:", self.max_total_lbl)
+        self._access_list_status = self._value_label("")
+        self._access_list_status.hide()
+        summary.addRow("", self._access_list_status)
         self._build_extra_summary_rows(summary)
         outer.addLayout(summary)
 
@@ -5500,7 +5605,7 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         self.buttons.rejected.connect(self.reject)
         # Emit a request signal rather than accept()ing here — the host runs
         # signing on a worker while the dialog stays visible.
-        self.confirm_btn.clicked.connect(self.sign_requested.emit)
+        self.confirm_btn.clicked.connect(self._request_sign)
 
         # --- events preview tab (lazy local simulation) --------------
         self._init_event_preview(self._tabs, known_addresses=known_addresses,
@@ -5597,6 +5702,10 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         for sp in (self.spin_gas, self.spin_priority, self.spin_gas_price):
             if sp is not None:
                 sp.valueChanged.connect(self._update_max_total)
+        if self.spin_max_fee is not None:
+            for sp in (self.spin_gas, self.spin_max_fee, self.spin_priority):
+                assert sp is not None
+                sp.valueChanged.connect(self._schedule_access_list)
 
     # --- shared widget helpers -------------------------------------
 
@@ -5892,6 +6001,7 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
             else info.get("nonce"))
         self._gas_ready = True
         self._on_gas_ready()
+        self._check_access_list()
         self._update_state()
 
     def _on_gas_failed(self, msg: str) -> None:
@@ -5906,19 +6016,25 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
                   self.spin_gas.value())
         if self.chain.eip1559:
             assert self.spin_max_fee is not None and self.spin_priority is not None
-            effective = (
-                self._base_fee_wei + _gwei_to_wei(self.spin_priority.value())
+            effective = min(
+                _gwei_to_wei(self.spin_max_fee.value()),
+                self._base_fee_wei + _gwei_to_wei(self.spin_priority.value()),
             )
         else:
             assert self.spin_gas_price is not None
             effective = _gwei_to_wei(self.spin_gas_price.value())
+        call = self._current_access_list_call()
+        estimate = self._selected_access_list(call)
+        if estimate is not None:
+            gas = estimate.gas_used
         fee_wei = gas * effective
-        fee_text = f"≈ {wei_to_ether(fee_wei)} {self.chain.symbol}"
+        fee_text = f"≈ {wei_to_ether(fee_wei):f} {self.chain.symbol}"
         if self._native_price_usd is not None:
             usd = wei_to_ether(fee_wei) * self._native_price_usd
             fee_text += f"  ({_format_usd(usd)})"
         self.max_total_lbl.setText(fee_text)
         self._update_extra_totals(fee_wei)
+        self._show_access_list_status(call, estimate, effective)
 
     def _native_value_text(self, wei: int) -> str:
         """A native amount with a USD estimate, like the fee line."""
@@ -5935,13 +6051,14 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
         # (Dialog.reject), so the dapp isn't told "cancelled" while the tx
         # broadcasts.
         self._signing = busy
-        ok_to_enable = not busy and self._gas_ready and self._inputs_valid()
-        self.confirm_btn.setEnabled(ok_to_enable)
+        self._update_confirmation()
         for btn in self.buttons.buttons():
             if btn is not self.confirm_btn:
                 btn.setEnabled(not busy)
         self._set_fee_controls_enabled(not busy and self._gas_ready)
         self._set_inputs_enabled(not busy)
+        if not busy:
+            self._schedule_access_list()
 
     def _set_fee_controls_enabled(self, enabled: bool) -> None:
         """Enable / disable the editable fee controls — on EVM the gas limit
@@ -5973,13 +6090,159 @@ class _TxComposerDialog(_EventPreviewMixin, Dialog):
             ceiling = _gwei_to_wei(self.spin_gas_price.value())
         return (gas * ceiling * 3) // 2
 
+    def _update_confirmation(self) -> None:
+        ready = not self._signing and self._gas_ready and self._inputs_valid()
+        call = self._current_access_list_call() if ready else None
+        self.confirm_btn.setEnabled(ready and not self._waiting_for_access_list(call))
+        if not self._signing:
+            self._update_max_total()
+
+    def _waiting_for_access_list(self, call: AccessListCall | None) -> bool:
+        return call is not None and (
+            call != self._access_list_call or self._access_list_deadline.isActive()
+        )
+
+    def _show_access_list_status(
+        self, call: AccessListCall | None, estimate: AccessListEstimate | None, rate: int,
+    ) -> None:
+        if call is None:
+            show_skip = self._inputs_valid() and not supports_access_list_check(self.chain)
+            if show_skip:
+                self._access_list_status.setText("No access list. Fee comparison unavailable on this network.")
+            self._access_list_status.setVisible(show_skip)
+            return
+        if self._waiting_for_access_list(call):
+            text = "Checking gas savings. Wait to confirm."
+        elif estimate is not None:
+            amount = format(wei_to_ether(estimate.gas_saved * rate), "f")
+            text = (f"Access list selected. Estimated savings: {estimate.gas_saved:,} gas "
+                    f"(≈ {amount} {self.chain.symbol}).")
+            if estimate.trimmed:
+                text += " Trimmed to fit Trezor limits."
+        elif self._access_list_estimate is not None:
+            text = "No access list. Savings could not be verified against the preview."
+        else:
+            text = f"No access list. {self._access_list_skip.value.capitalize()}."
+        self._access_list_status.setText(text)
+        self._access_list_status.show()
+
+    def _request_sign(self) -> None:
+        # The wallet nonce can change while the dialog is open.
+        self._update_confirmation()
+        if self.confirm_btn.isEnabled():
+            self.sign_requested.emit()
+        else:
+            self._check_access_list()
+
     def _update_state(self) -> None:
-        ok = self._gas_ready and self._inputs_valid()
-        self.confirm_btn.setEnabled(ok)
+        self._update_confirmation()
         self._refresh_decoded_view()
-        self._update_max_total()
 
     # --- request construction --------------------------------------
+
+    _ACCESS_LIST_REFRESH_MS = 1_500
+    _ACCESS_LIST_MAX_AGE_S = 2.0
+
+    def configure_access_list_wallet(self, is_trezor: Callable[[str], bool]) -> None:
+        self._trezor_access_list = is_trezor(self._from_addr)
+        self._schedule_access_list()
+
+    def note_chain_head(self, chain: Chain, block: int) -> None:
+        if chain.chain_id != self.chain.chain_id or block <= self._access_list_head:
+            return
+        self._access_list_head = block
+        estimate = self._access_list_estimate
+        if estimate is not None and estimate.block_number < block:
+            self._access_list_estimate = None
+            if not self._access_list_deadline.isActive():
+                self._access_list_call = None
+                self._schedule_access_list()
+
+    def _schedule_access_list(self) -> None:
+        if self._gas_ready and supports_access_list_check(self.chain):
+            self._access_list_timer.start(150)
+            self._update_confirmation()
+
+    def _current_access_list_call(self) -> AccessListCall | None:
+        if (not self._gas_ready or self._signing or not self._inputs_valid()
+                or not supports_access_list_check(self.chain)):
+            return None
+        try:
+            return AccessListCall.from_request(
+                self.finalised_request(), trezor=self._trezor_access_list)
+        except SignerError:
+            return None
+
+    def _check_access_list(self) -> None:
+        if self._access_list_deadline.isActive():
+            return
+        call = self._current_access_list_call()
+        if call is None or self._sim_key != (call.sender, call.recipient, call.data, call.value):
+            return
+        self._access_list_timer.stop()
+        previous = self._access_list_estimate if self._access_list_call == call else None
+        self._access_list_estimate = None
+        self._access_list_call = call
+        worker = AccessListWorker(self.chain, call, previous)
+        self._access_list_worker = worker
+        worker.ready.connect(self._on_access_list_ready)
+        self._access_list_deadline.start(round(ACCESS_LIST_BUDGET_SECONDS * 1000))
+        self._update_confirmation()
+        self._start_worker(worker)
+
+    def _on_access_list_ready(self, result: AccessListResult) -> None:
+        if self.sender() is not self._access_list_worker:
+            return
+        self._access_list_worker = None
+        if isinstance(result, AccessListEstimate) and result.block_number >= self._access_list_head:
+            self._access_list_estimate = result
+        else:
+            self._access_list_skip = (result if isinstance(result, AccessListSkip)
+                                      else AccessListSkip.UNAVAILABLE)
+        self._finish_access_list()
+
+    def _on_access_list_timeout(self) -> None:
+        self._access_list_worker = None
+        self._access_list_estimate = None
+        self._access_list_skip = AccessListSkip.TIMEOUT
+        self._finish_access_list()
+
+    def _finish_access_list(self) -> None:
+        if self._access_list_worker is not None:
+            return
+        current = self._current_access_list_call()
+        if current != self._access_list_call:
+            self._access_list_deadline.stop()
+            self._schedule_access_list()
+        elif self._access_list_estimate is not None:
+            if not self._sim_done:
+                return
+            self._access_list_deadline.stop()
+            self._access_list_timer.start(self._ACCESS_LIST_REFRESH_MS)
+        else:
+            self._access_list_deadline.stop()
+        self._update_confirmation()
+
+    def _selected_access_list(self, call: AccessListCall | None) -> AccessListEstimate | None:
+        estimate = self._access_list_estimate
+        if (call is not None and estimate is not None
+                and estimate.block_number >= self._access_list_head
+                and time.monotonic() - estimate.checked_at < self._ACCESS_LIST_MAX_AGE_S
+                and call == self._access_list_call
+                and self._sim_key == (call.sender, call.recipient, call.data, call.value)
+                and self._access_list_preview == estimate.logs):
+            return estimate
+        return None
+
+    def apply_access_list(self, req: SigningRequest) -> SigningRequest:
+        """Use the same candidate as the fee summary for the current request."""
+        from dataclasses import replace
+        call = self._current_access_list_call()
+        if AccessListCall.from_request(req, trezor=self._trezor_access_list) == call:
+            estimate = self._selected_access_list(call)
+            if estimate is not None:
+                return replace(req, access_list=estimate.access_list)
+        return req
 
     def _sim_params(self):
         """Tx params for the events preview, derived from ``_build_request``.
@@ -6325,7 +6588,7 @@ class SignTransactionDialog(_TxComposerDialog):
             self.request_simulation()                    # re-preview (debounced)
         # Invalid input just disables Confirm — no field restyle, so its native
         # frame stays identical to the other inputs (gas etc.).
-        self.confirm_btn.setEnabled(self._gas_ready and self._inputs_valid())
+        self._update_confirmation()
 
     def _inputs_valid(self) -> bool:
         return self._allowance_valid

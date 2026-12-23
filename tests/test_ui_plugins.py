@@ -1439,6 +1439,41 @@ class TestTransactionsPlugin:
         assert dialog.tx is sample_tx
         assert dialog.chain is ETH
 
+    @pytest.mark.parametrize("cached, payload, expected", [
+        (True, None, "Used"),
+        (False, None, "None"),
+        (None, {"type": "0x2", "accessList": [{"address": ADDR, "storageKeys": []}]}, "Used"),
+        (None, {"type": "0x2", "accessList": []}, "None"),
+        (None, {"type": "0x2"}, "Could not verify"),
+        (None, None, "Could not verify"),
+    ])
+    def test_details_show_signed_access_list_status(self, qtbot, monkeypatch, cached, payload, expected):
+        from unittest.mock import MagicMock
+        from qeth.plugins.transactions import AccessListStatusWorker, EthClient, TransactionDetailsDialog
+
+        tx = Transaction(
+            chain_id=1, hash="0x" + "aa" * 32, block_number=1,
+            timestamp=1779618611, nonce=1, from_addr=ADDR,
+            to_addr="0x" + "22" * 20, value_wei=0, gas_used=21000,
+            gas_price_wei=10**9, method_id="", input_data="0x", success=True,
+            access_list_used=cached,
+        )
+        rpc = MagicMock(return_value=payload)
+        monkeypatch.setattr(EthClient, "rpc", rpc)
+
+        def start(worker):
+            if isinstance(worker, AccessListStatusWorker):
+                worker.run()
+
+        dlg = TransactionDetailsDialog(
+            tx, ETH, abi_source=None, abi_cache=MagicMock(), start_worker=start)
+        qtbot.addWidget(dlg)
+        assert dlg._access_list_value.text() == expected
+        if cached is None:
+            rpc.assert_called_once_with("eth_getTransactionByHash", [tx.hash])
+        else:
+            rpc.assert_not_called()
+
     def test_details_dialog_closes_on_escape(self, qtbot, tmp_qeth):
         """Esc must dismiss the (modeless) details dialog — its Close
         button has no mnemonic, so Escape is the keyboard exit."""

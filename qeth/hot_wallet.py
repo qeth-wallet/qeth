@@ -29,6 +29,7 @@ from pathlib import Path
 
 from .chains import Chain
 from .fsatomic import atomic_write_text
+from .access_list import rpc_access_list
 from .signing import (
     MessageSigningRequest, Signer, SignerError, SigningRequest,
     TronMessageSigningRequest, TronSigningRequest, TronTypedDataSigningRequest,
@@ -376,6 +377,7 @@ class HotWalletSigner(Signer):
             tx["maxFeePerGas"] = req.max_fee_per_gas
             tx["maxPriorityFeePerGas"] = req.max_priority_fee_per_gas
             tx["type"] = 2
+            tx["accessList"] = rpc_access_list(req.access_list)
         else:
             if req.gas_price is None:
                 raise SignerError(

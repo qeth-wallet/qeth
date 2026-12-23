@@ -136,7 +136,12 @@ class FakeEthereum:
             "type": 2, "chainId": kw["chain_id"], "nonce": kw["nonce"],
             "gas": kw["gas_limit"], "to": kw["to"], "value": kw["value"],
             "data": kw["data"], "maxFeePerGas": kw["max_gas_fee"],
-            "maxPriorityFeePerGas": kw["max_priority_fee"], "accessList": [],
+            "maxPriorityFeePerGas": kw["max_priority_fee"],
+            "accessList": [
+                {"address": entry.address,
+                 "storageKeys": [HexBytes(key).to_0x_hex() for key in entry.storage_keys]}
+                for entry in kw["access_list"]
+            ],
         }, _derive(n)[0])
         return signed.v, signed.r.to_bytes(32, "big"), signed.s.to_bytes(32, "big")
 
@@ -232,8 +237,10 @@ def _chain(chain_id: int = 1, eip1559: bool = True):
 # --- transactions -------------------------------------------------------------
 
 
-def test_eip1559_tx_recovers_to_the_account(device):
-    raw = TrezorSigner(_account()).sign(_req(data="0xa9059cbb"), _chain())
+@pytest.mark.parametrize("access_list", [(), ((TO, ("0x" + "00" * 32,)),)])
+def test_eip1559_tx_recovers_to_the_account(device, access_list):
+    raw = TrezorSigner(_account()).sign(
+        _req(data="0xa9059cbb", access_list=access_list), _chain())
 
     assert Account.recover_transaction(raw) == _address(N_PATH)
     tx = TypedTransaction.from_bytes(HexBytes(raw)).as_dict()
@@ -246,6 +253,17 @@ def test_eip1559_tx_recovers_to_the_account(device):
     sign_kw = device.calls[1][1]
     assert sign_kw["supports_definition_request"] is True
     assert sign_kw["definition_source"] is not None
+
+
+@pytest.mark.parametrize("access_list", [
+    tuple((f"0x{n:040x}", ()) for n in range(1, 14)),
+    ((TO, tuple(f"0x{n:064x}" for n in range(13))),),
+])
+def test_list_over_legacy_limits_signs_as_the_original_transaction(device, access_list):
+    raw = TrezorSigner(_account()).sign(_req(access_list=access_list), _chain())
+    assert Account.recover_transaction(raw) == _address(N_PATH)
+    assert not TypedTransaction.from_bytes(HexBytes(raw)).as_dict()["accessList"]
+    assert device.calls[1][1]["access_list"] == []
 
 
 def test_legacy_tx_recovers_with_eip155_v(device):

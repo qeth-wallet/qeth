@@ -92,6 +92,19 @@ class TestParseSendTransactionParams:
         }], CHAIN_ID)
         assert req.gas_price == 5 * 10**9
 
+    @pytest.mark.parametrize("entries", [
+        {},
+        [None],
+        [{"address": "0x01", "storageKeys": []}],
+        [{"address": TOKEN_LOWER, "storageKeys": ["0x01"]}],
+        [{"address": TOKEN_LOWER, "storageKeys": "0x" + "00" * 32}],
+    ])
+    def test_rejects_malformed_access_list(self, entries):
+        with pytest.raises(SignerError, match="invalid accessList"):
+            parse_send_transaction_params([{
+                "from": ADDR_LOWER, "to": TOKEN_LOWER, "accessList": entries,
+            }], CHAIN_ID)
+
     def test_missing_from_raises(self):
         with pytest.raises(SignerError):
             parse_send_transaction_params([{"to": TOKEN_CHECKSUM}], CHAIN_ID)
@@ -1060,10 +1073,13 @@ class TestRpcDispatchSendTransaction:
             asyncio.run(go())
         assert ei.value.code == -32601
 
-    def test_dispatch_with_bridge_returns_hash(self, qtbot):
+    def test_dispatch_passes_the_dapp_access_list_to_the_signer_bridge(self, qtbot):
         bridge = SignerBridge()
+        received = []
+        key = "0x" + "12" * 32
 
         def on_request(req, fut):
+            received.append(req)
             bridge.resolve(fut, "0xfeed")
         bridge.request_received.connect(on_request)
 
@@ -1071,10 +1087,20 @@ class TestRpcDispatchSendTransaction:
 
         async def go():
             return await server._dispatch("eth_sendTransaction", [{
-                "from": ADDR_LOWER, "to": TOKEN_LOWER,
+                "type": "0x1", "from": ADDR_LOWER, "to": TOKEN_LOWER,
+                "gasPrice": "0x3b9aca00",
+                "accessList": [
+                    {"address": TOKEN_LOWER, "storageKeys": [key, key]},
+                    {"address": ADDR_LOWER, "storageKeys": []},
+                ],
             }])
 
         assert asyncio.run(go()) == "0xfeed"
+        req, = received
+        assert req.requested_access_list == (
+            (TOKEN_CHECKSUM, (key, key)), (ADDR_CHECKSUM, ()),
+        )
+        assert req.access_list == ()
 
     def test_dispatch_user_cancel_surfaces_as_rpc_error(self, qtbot):
         bridge = SignerBridge()

@@ -34,6 +34,7 @@ from eth_utils import to_checksum_address
 from PySide6.QtCore import QObject, QThread, Signal
 
 from . import QULONGLONG
+from .access_list import AccessList, parse_access_list, rpc_access_list
 from .tron.client import TronClient, TronError, TronTransportError
 from .tron.fees import build_tx
 from .tron.tx import Contract as TronContract, TronTx, recover_signer, signed_transaction
@@ -70,6 +71,9 @@ class SigningRequest:
     # from the incoming request headers. ``None`` for locally
     # initiated requests (e.g. the user clicked Send in the UI).
     origin: str | None = None
+    access_list: AccessList = ()
+    # A dapp-supplied candidate stays separate from the list approved for signing.
+    requested_access_list: AccessList = ()
 
 
 def _hex_to_int(v) -> int | None:
@@ -100,6 +104,11 @@ def parse_send_transaction_params(
     from_addr = to_checksum_address(p["from"])
     to_raw = p.get("to")
     to_addr = to_checksum_address(to_raw) if to_raw else None
+    entries = p.get("accessList")
+    try:
+        access_list = parse_access_list(entries) if entries is not None else ()
+    except ValueError as exc:
+        raise SignerError(f"invalid accessList: {exc}") from exc
     return SigningRequest(
         chain_id=chain_id,
         from_addr=from_addr,
@@ -112,6 +121,7 @@ def parse_send_transaction_params(
         gas_price=_hex_to_int(p.get("gasPrice")),
         nonce=_hex_to_int(p.get("nonce")),
         origin=origin,
+        requested_access_list=access_list,
     )
 
 
@@ -139,6 +149,22 @@ class OriginalFees:
     gas_price: int | None = None
     gas: int | None = None
     nonce: int | None = None
+
+
+def signed_tx_uses_access_list(raw_signed: str | None) -> bool | None:
+    """Read the access list from the signed envelope. None means unknown."""
+    if not raw_signed:
+        return None
+    from hexbytes import HexBytes
+    try:
+        raw = HexBytes(raw_signed)
+        if raw and raw[0] < 0x80:
+            from eth_account.typed_transactions import TypedTransaction
+            return bool(TypedTransaction.from_bytes(raw).as_dict().get("accessList"))
+        decode_tx_fees(raw_signed)  # Check that this is a valid legacy envelope.
+        return False
+    except Exception:
+        return None
 
 
 def decode_tx_fees(raw_signed: str) -> OriginalFees:
@@ -399,7 +425,9 @@ def unsigned_eip1559_tx(req: SigningRequest, chain_id: int) -> bytes:
     return b"\x02" + rlp.encode([
         chain_id, req.nonce, req.max_priority_fee_per_gas, req.max_fee_per_gas,
         req.gas, to_bytes(hexstr=req.to_addr) if req.to_addr else b"",
-        req.value_wei, to_bytes(hexstr=req.data or "0x"), [],
+        req.value_wei, to_bytes(hexstr=req.data or "0x"),
+        [[to_bytes(hexstr=address), [to_bytes(hexstr=key) for key in keys]]
+         for address, keys in req.access_list],
     ])
 
 
@@ -427,7 +455,7 @@ def signed_eip1559_tx(
     encoder yields bytes identical to a locally-signed tx."""
     from eth_account.typed_transactions import TypedTransaction
     from eth_utils import to_bytes
-    return TypedTransaction.from_dict({
+    raw = TypedTransaction.from_dict({
         "type": 2,
         "chainId": chain_id,
         "nonce": req.nonce,
@@ -439,10 +467,15 @@ def signed_eip1559_tx(
         "to": to_checksum_address(req.to_addr) if req.to_addr else "",
         "value": req.value_wei,
         "data": to_bytes(hexstr=req.data or "0x"),
-        "accessList": [],
+        "accessList": rpc_access_list(req.access_list),
         "v": v - 27 if v >= 27 else v,
         "r": r, "s": s,
     }).encode()
+    if req.access_list:
+        from eth_account import Account
+        if Account.recover_transaction(raw).lower() != req.from_addr.lower():
+            raise SignerError("The device signature does not match the transaction with its access list")
+    return raw
 
 
 def signed_legacy_tx(req: SigningRequest, v: int, r: int, s: int) -> bytes:

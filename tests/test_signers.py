@@ -270,6 +270,7 @@ class TestBeginSignWiring:
         chain = SimpleNamespace(chain_id=1, is_evm=True)
         dialog = SimpleNamespace(
             finalised_request=lambda: finalised,
+            apply_access_list=lambda req: req,
             set_signing_in_progress=sip.append)
 
         mainwindow._begin_sign(

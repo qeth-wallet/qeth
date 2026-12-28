@@ -75,6 +75,32 @@ def test_plain_value_transfer_has_no_logs():
     assert logs == []
 
 
+def test_eip7702_delegated_target_runs_the_delegate_code():
+    """A delegated account's code is only a pointer to a contract. Executing
+    the pointer falsely warned that a plain ETH send to it would revert."""
+    delegate = "0x" + "ee" * 20
+
+    class _Delegated(_WorldReader):
+        def get_account(self, address):
+            if address.lower() == delegate:
+                return (0, 1, SLOAD_LOG_CODE)
+            return super().get_account(address)
+
+    world = _Delegated(code=bytes.fromhex("ef0100" + delegate[2:]),
+                       storage={0: 5})
+    logs = simulate_logs(CHAIN, FROM, USDC, "0x", 10**18, fork_reader=world)
+    # The delegate's code runs on the delegated account's own storage.
+    assert [(lg["address"].lower(), lg["data"]) for lg in logs] == [
+        (USDC, "0x" + "00" * 31 + "05")]
+
+
+def test_eip7702_delegation_to_a_precompile_runs_no_code():
+    # EIP-7702: a delegation to a precompile executes as empty code.
+    world = _WorldReader(code=bytes.fromhex("ef0100" + "00" * 19 + "04"))
+    assert simulate_logs(CHAIN, FROM, USDC, "0x", 10**18,
+                         fork_reader=world) == []
+
+
 def test_insufficient_funds_returns_none():
     world = _WorldReader(balance=1)   # sender can't cover the value
     assert simulate_logs(CHAIN, FROM, USDC, "0x", 10**18,

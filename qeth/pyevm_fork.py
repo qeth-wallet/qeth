@@ -475,6 +475,8 @@ def run_fork_call(reader: StateReader, block: dict, *, chain_id: int,
     ``block`` is the env dict from ``simulate._latest_block``: number,
     timestamp, basefee, gas_limit, coinbase, mix_hash, excess_blob_gas.
     """
+    from eth._utils.address import force_bytes_to_address
+    from eth._utils.state import code_is_delegation_designation
     from eth.constants import BLANK_ROOT_HASH
     from eth.db.atomic import AtomicDB
     from eth.vm.execution_context import ExecutionContext
@@ -509,13 +511,24 @@ def run_fork_call(reader: StateReader, block: dict, *, chain_id: int,
     if data and data not in ("0x", "0X"):
         calldata = bytes.fromhex(data[2:] if data.startswith("0x") else data)
 
+    # An EIP-7702 account's code is a pointer (0xef0100 + address) to the
+    # contract it delegates to; run that contract, as a real transaction does.
+    # The pointer itself isn't executable, so running it falsely reverts.
+    code = state.get_code(to)
+    code_address = to
+    if code_is_delegation_designation(code):
+        code_address = force_bytes_to_address(code[3:])
+        code = state.get_code(code_address)
+
     message = Message(
         gas=min(context.gas_limit or _CALL_GAS, _CALL_GAS),
         to=to,
         sender=sender,
         value=int(value or 0),
         data=calldata,
-        code=state.get_code(to),
+        code=code,
+        code_address=code_address,
+        is_delegation=code_address != to,
     )
     tx_context = state.get_transaction_context_class()(
         gas_price=0, origin=sender)

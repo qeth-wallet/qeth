@@ -11,8 +11,8 @@
 # path via QETH_BUNDLE_HELIOS; copy them this one.
 set -euo pipefail
 
-HELIOS_VERSION="0.12.1"
-HELIOS_SHA256="9913fd8595d94f7d2a13619e508fe5c30ad99830fceda046b869fdcdcf380cfe"
+HELIOS_VERSION="0.12.2"
+HELIOS_SHA256="1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8"
 URL="https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_amd64.tar.gz"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"

@@ -149,9 +149,12 @@ BC-UR library vs. implementing the (well-specified) registry CBOR ourselves.
   address's case and the `ethereum:` URI.
 - Animated signing requests target **120-byte fragments** (typically QR v9),
   prioritizing larger modules for low-resolution cameras over fewer frames.
-  Requests up to 150 bytes remain static. The animation targets **6 fps** using
-  fractional monotonic deadlines. A background worker prepares at most four
-  images ahead; only installing/resizing the image happens on the GUI thread.
+  Requests up to 150 bytes remain static. The animation targets **6 fps** and
+  holds frames at QR version 13 and above for **400 ms** to give the wallet
+  camera more time to capture each dense image. The diagnostic keeps its
+  requested frame rate. The scheduler uses fractional monotonic deadlines.
+  A background worker prepares at most four images ahead. The GUI thread
+  installs and resizes each image.
   If preparation or the GUI falls behind, the current QR stays visible and
   display resumes without catch-up flashes. The wallet retains a fixed QR
   version per message, selected after a short physical pair favored it and the

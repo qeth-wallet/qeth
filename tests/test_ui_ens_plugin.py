@@ -23,6 +23,7 @@ from qeth.plugins.ens import (
     _VALUE_ROLE, EnsPanel, EnsPlugin,
 )
 
+pytestmark = pytest.mark.usefixtures("tmp_qeth")
 
 ETH = next(c for c in DEFAULT_CHAINS if c.chain_id == 1)
 ADDR = "0x7a16ff8270133f063aab6c9977183d9e72835428"

@@ -345,7 +345,7 @@ class EthClient:
     def get_balance(self, address: str, block: str = "latest") -> int:
         """Native balance in wei."""
         return int(self._w3.eth.get_balance(
-            self._w3.to_checksum_address(address),
+            Web3.to_checksum_address(address),
             cast("BlockIdentifier", block)))
 
     def get_block_number(self) -> int:
@@ -356,7 +356,7 @@ class EthClient:
 
     def get_transaction_count(self, address: str, block: str = "pending") -> int:
         return int(self._w3.eth.get_transaction_count(
-            self._w3.to_checksum_address(address),
+            Web3.to_checksum_address(address),
             cast("BlockIdentifier", block)))
 
     def gas_price(self) -> int:

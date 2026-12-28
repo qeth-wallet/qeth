@@ -167,7 +167,10 @@ exclude-newer = "1 week"
 #   Root CA - G3", which cross-signs them, so requests (web3's HTTP provider) —
 #   and in the AppImage, whose AppRun points SSL_CERT_FILE at certifi's bundle,
 #   ALL of qeth's HTTPS — trusted them.
-constraint-dependencies = ["certifi>=2026.10.19"]
+#   urllib3 < 2.8.1 lets a hostile server exhaust memory through a negative chunk
+#   size (CVE-2026-141414) or a crafted gzip body (CVE-2026-141413); every
+#   requests / web3 HTTP response is read that way.
+constraint-dependencies = ["certifi>=2026.10.19", "urllib3>=2.8.1"]
 
 [tool.uv.exclude-newer-package]
 # ty is a fast-moving preview tool we run locally (never shipped) and track at

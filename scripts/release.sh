@@ -85,7 +85,10 @@ echo ">> qeth $VERSION  (out: $OUT  publish: $PUBLISH)"
 echo ">> [0/4] uv.lock pre-flight"
 uv lock --locked --quiet \
   || { echo "!! uv.lock is out of sync with pyproject.toml — run uv lock"; exit 1; }
+# GHSA-rr9w-vmjp-9cg9: Pillow's ImageMath, which nothing we ship uses. No fixed
+# release exists; the exemption ends by itself once there is one.
 uv audit --locked --preview-features audit-command \
+     --ignore-until-fixed GHSA-rr9w-vmjp-9cg9 \
   || { echo "!! uv audit flagged the locked dependencies"; exit 1; }
 shipped="$(uv export --locked --quiet --no-dev --no-emit-project --no-hashes \
              --extra bundled --extra simulate --extra qr --extra trezor \

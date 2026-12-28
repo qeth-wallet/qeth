@@ -1,5 +1,5 @@
 Name:           qeth
-Version:        0.27.2
+Version:        0.27.3
 Release:        1%{?dist}
 Summary:        Qt Ethereum wallet with Ledger support and a Frame-compatible JSON-RPC server
 
@@ -148,6 +148,13 @@ install -Dm0644 qeth/assets/logos/qeth-icon-rounded.svg \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.michwill.qeth.svg
 
 %changelog
+* Mon Dec 28 2026 Michael Egorov <michwill@yieldbasis.com> - 0.27.3-1
+- Transaction previews: sending to an account with an EIP-7702 delegation no
+  longer shows a false revert warning
+- Quitting while a background request is still running no longer crashes
+- Air-gapped signing: dense animated QR codes hold each frame longer
+- The -verify variant bundles Helios 0.12.2
+
 * Thu Dec 10 2026 Michael Egorov <michwill@yieldbasis.com> - 0.27.2-1
 - Token notifications: a transfer in your own transaction no longer notifies
   twice when the node gives it a different position in the receipt than in
